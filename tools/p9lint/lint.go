@@ -31,6 +31,7 @@ const (
 	RuleRcRedirect  = "rc-redirect"
 	RuleRcFHS       = "rc-fhs-path"
 	RuleRcDquote    = "rc-dquote"
+	RuleRcDangling  = "rc-dangling"
 
 	RuleMkIfeq   = "mk-ifeq"
 	RuleMkShell  = "mk-shell"
@@ -119,7 +120,11 @@ var rcByPath = map[string]bool{
 	"boot/profile": true,
 }
 
-func (c *Config) exempt(rel string, k fileKind) bool {
+// Exempt reports whether rel is deliberately outside the lint: vendored APE and
+// UNIX trees, the fixtures, host-side boot scripts, and ODD task records.  It is
+// exported so ./boot/check decides what to parse inside the guest by the same
+// rule the linter applies, instead of a second copy that could drift.
+func (c *Config) Exempt(rel string, k fileKind) bool {
 	for _, t := range exemptTrees {
 		if rel == t || strings.HasPrefix(rel, t+"/") {
 			return true
@@ -210,7 +215,7 @@ func (c *Config) Check(spec Spec) ([]Diagnostic, error) {
 	}
 	rel := c.rel(spec.Path)
 	kind := classify(rel, src)
-	if c.exempt(rel, kind) {
+	if c.Exempt(rel, kind) {
 		return nil, nil
 	}
 	if kind == kindC {

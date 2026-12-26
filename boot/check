@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""Verify this checkout before its change is offered, and refuse a weakened gate.
+
+Usage: boot/check         what every change must pass
+       boot/check --full  also rebuild and boot the kernel
+
+The gate.  `gate-approved` is a tag only the user creates or moves; it records
+which version of the checks below the user reviewed.  Every protected path must
+match that tag, so an edit that would let the run pass without checking anything
+fails here instead.  A missing tag refuses to run, so deleting it cannot disable
+the gate.  An agent must never create or move it.
+
+Then: tools/p9lint's own tests (each rule keeps a fixture that must fail, so a
+loosened rule breaks its test); p9lint over what this branch wrote, counting
+untracked and ignored files as well as staged ones, with the APE directory list
+computed at the merge-base with upstream; the GOOS=plan9 build of the same
+linter; a headless guest that parses every touched rc script with the real rc,
+runs mk(1) in every touched build directory, and reports a warning on a changed
+line as a failure; and boot/test, the diskless loop end to end.
+
+--full, or a changed hash of non-doc sys/src/9 sources, adds the kernel build
+and boot.  That hash lives in the local gitignored cache, so editing
+sys/src/9/AGENTS.md never forces a kernel rebuild.
+
+Exit status: 0 pass, 1 a check failed, 2 cannot run.
+"""
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "9craft"
+KERNEL_STAMP = CACHE / "kernel.hash"
+GATE_STAMP = CACHE / "gate.commit"
+TAG = "gate-approved"
+GUEST = "usr/glenda/tmp/check"
+
+# Everything that can weaken this gate.  boot/mkdirs and boot/u9fs join the list
+# S6 names because they build and serve the very tree the guest checks: a change
+# to either can stop a check from seeing the files it is meant to inspect.
+PROTECTED = (
+    ".gitignore",
+    "tools/p9lint",
+    "boot/check",
+    "boot/test",
+    "boot/test-kernel",
+    "boot/exec",
+    "boot/qemu",
+    "boot/profile",
+    "boot/getbin",
+    "boot/plan9.ini",
+    "boot/iso.pin",
+    "boot/mkdirs",
+    "boot/u9fs",
+)
+
+def path_name(rel):
+    return rel.rsplit("/", 1)[-1]
+
+
+# A compiler diagnostic names a file and a line, with or without `warning:`.
+DIAG = re.compile(r"^(?:warning: )?(?P<file>[^:]+):(?P<line>\d+)")
+
+
+def say(message):
+    print(f"boot/check: {message}", flush=True)
+
+
+def refuse(message):
+    print(f"boot/check: {message}\n", file=sys.stderr, flush=True)
+    sys.exit(2)
+
+
+def fail(message):
+    print(f"boot/check: FAIL {message}\n", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def git(*args, check=True):
+    done = subprocess.run(["git", "-C", str(CHECKOUT), *args],
+                          capture_output=True, text=True)
+    if check and done.returncode != 0:
+        refuse(f"git {' '.join(args)}: {done.stderr.strip()}")
+    return done
+
+
+def merge_base():
+    branch = "upstream/front"
+    done = git("merge-base", "HEAD", branch, check=False)
+    if done.returncode == 0 and done.stdout.strip():
+        return done.stdout.strip()
+    refuse(f"no {branch} to compare with, so the APE list and the changed-file\n"
+           "set cannot be computed. `origin` is deliberately not tried: that is\n"
+           "the fork, and its `front` branch is not 9front. Point `upstream` at\n"
+           "9front and fetch it:\n"
+           "    git remote add upstream git://git.9front.org/plan9front/9front\n"
+           "    git fetch upstream")
+
+
+def gate_signer(tag):
+    """Report how the tag was signed, so the approval is visible, not assumed."""
+    kind = git("cat-file", "-t", f"refs/tags/{TAG}", check=False)
+    if kind.returncode != 0 or kind.stdout.strip() != "tag":
+        return "unsigned (a lightweight tag: the approval rests on the tag move alone)"
+    done = git("tag", "-v", TAG, check=False)
+    for line in done.stdout.splitlines():
+        if "Good signature" in line:
+            return line.strip()
+    return "a signed tag whose signature does NOT verify"
+
+
+# Ignored build output inside the gate, spelled out one by one.  A pattern such
+# as `*.o` would also excuse a hand-written object file an agent dropped there,
+# so anything not on this list counts as a gate change even when .gitignore
+# hides it from git status.
+GATE_OUTPUT = (
+    re.compile(r"^boot/u9fs/[A-Za-z0-9_]+[.]o$"),
+    re.compile(r"^boot/u9fs/u9fs$"),
+    re.compile(r"^boot/cache/[^/]+$"),
+    re.compile(r"^tools/p9lint/p9lint$"),
+)
+
+
+def gate_output(rel):
+    return any(pattern.match(rel) for pattern in GATE_OUTPUT)
+
+
+def gate_state(commit):
+    """Every protected path that differs from the tagged tree, tracked or not."""
+    changed = []
+    diff = git("diff", "--name-only", commit, "--", *PROTECTED, check=False)
+    if diff.returncode != 0:
+        refuse(f"git diff against {TAG}: {diff.stderr.strip()}")
+    changed += [p for p in diff.stdout.splitlines() if p.strip()]
+    # --others without --exclude-standard also lists ignored files: an agent can
+    # add a rule that hides a new file from git status, so counting only the
+    # untracked-and-not-ignored set would leave exactly that hole open.
+    fresh = git("ls-files", "--others", "-z", "--", *PROTECTED)
+    changed += [p for p in fresh.stdout.split("\0") if p.strip()]
+    return [p for p in changed if not gate_output(p)]
+
+
+def check_local_excludes():
+    """No local ignore source may hide work from this check.
+
+    `.gitignore` is itself protected, so a rule there needs the user's tag move.
+    `.git/info/exclude` and core.excludesFile are local and never pushed, so an
+    agent could hide a whole file from `git status` with them and no review
+    would see the rule; both must be empty.
+    """
+    exclude = CHECKOUT / ".git/info/exclude"
+    if exclude.is_file():
+        lines = [l.strip() for l in exclude.read_text().splitlines()
+                 if l.strip() and not l.strip().startswith("#")]
+        if lines:
+            fail("a local ignore file hides work from this check:\n"
+                 f"    .git/info/exclude: {len(lines)} rule(s)\n"
+                 "    That file is never pushed, so no review sees it. Remove the\n"
+                 "    rules, or move them into .gitignore (which is gate-protected).")
+    done = git("config", "--get", "core.excludesFile", check=False)
+    if done.stdout.strip():
+        fail("core.excludesFile is set, so files can be hidden from this check\n"
+             f"    without a reviewed rule: {done.stdout.strip()}\n"
+             "    Unset it, or move the rule into .gitignore (gate-protected).")
+
+
+def check_gate():
+    """The reviewed gate, byte for byte, or a loud stop."""
+    tag = git("rev-parse", "--verify", f"refs/tags/{TAG}^{{commit}}", check=False)
+    if tag.returncode != 0:
+        refuse(f"the tag {TAG} does not exist. It is the user's approval of this\n"
+               "gate and the only proof that the checks below are the reviewed\n"
+               "ones. Nothing was verified.\n\n"
+               "Ask the user to review these paths, then run:\n"
+               f"    git tag -f {TAG}\n\n"
+               "An agent must never create or move that tag, and an agent that\n"
+               "does has bypassed the gate no matter what this run says.")
+    commit = tag.stdout.strip()
+    changed = gate_state(commit)
+    if changed:
+        fail("the protected gate differs from " + TAG + ":\n    "
+             + "\n    ".join(sorted(set(changed))) + "\n\n"
+             "    These paths decide what gets checked, so an unreviewed edit to\n"
+             "    one of them would let the rest of this run pass without checking\n"
+             "    anything. Review the difference and, if it is the change you\n"
+             "    want, move the tag yourself:\n"
+             f"        git diff {TAG} -- {' '.join(PROTECTED)}\n"
+             f"        git tag -f {TAG}\n\n"
+             "    An agent must never do that.")
+    signer = gate_signer(commit)
+    try:
+        previous = GATE_STAMP.read_text().strip()
+    except OSError:
+        previous = ""
+    if previous and previous != commit:
+        say("NOTE: " + TAG + f" moved since the last pass: {previous[:12]} -> {commit[:12]}."
+            " Confirm that move was yours.")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    GATE_STAMP.write_text(commit + "\n")
+    say(f"gate intact ({TAG} = {commit[:12]}, {signer})")
+
+
+class Change:
+    """This branch's work, measured from the merge-base with upstream.
+
+    An untracked file is work in progress that has not been staged yet, and a
+    check that only reads `git diff` would wave it through: the agent could
+    write POSIX C, leave it unstaged, and still get a PASS.  Untracked files
+    therefore count too, linted whole rather than by line, because every line
+    of a file nobody has committed yet is new.
+    """
+
+    def __init__(self, base):
+        self.base = base
+        names = git("diff", "--name-only", base, "--").stdout
+        self.paths = [p for p in names.splitlines() if p.strip()]
+        fresh = git("ls-files", "--others", "--exclude-standard", "-z").stdout
+        self.untracked = [p for p in fresh.split("\0") if p.strip()]
+        self.present = [p for p in dict.fromkeys(self.paths + self.untracked)
+                        if (CHECKOUT / p).is_file()]
+        self.c = [p for p in self.present if p.endswith((".c", ".h"))]
+        # A change to mkfile, mkone or mkmany can break a build on its own, and
+        # it names the directory to build even when no C file in it changed.
+        self.mk = [p for p in self.present
+                   if path_name(p) in ("mkfile", "mkone", "mkmany")]
+        self.lines = self.added_lines()
+        # Every line of an unstaged file is new, so no range narrows it.
+        self.whole = {p for p in self.untracked if p in self.present}
+
+    def added_lines(self):
+        """path -> the lines a file gained, or None when all of it counts."""
+        diff = git("diff", "--unified=0", self.base, "--", *self.paths, check=False)
+        if diff.returncode != 0:
+            refuse(f"git diff: {diff.stderr.strip()}")
+        out, path = {}, None
+        for line in diff.stdout.splitlines():
+            if line.startswith("+++ b/"):
+                path = line[6:]
+                out.setdefault(path, set())
+            elif line.startswith("@@") and path:
+                span = line.split(" ", 3)[2][1:]
+                start, _, count = span.partition(",")
+                count = int(count or "1")
+                first = int(start)
+                out[path].update(range(first, first + count))
+        return out
+
+    def covers(self, path, line):
+        """Whether a finding on path:line is this branch's responsibility."""
+        if path in self.whole:
+            return True
+        return line in self.lines.get(path, ())
+
+    def specs(self):
+        """path:START-END specs so p9lint reports only what this branch wrote."""
+        specs = []
+        for path in self.present:
+            if path in self.whole:
+                specs.append(path)  # a whole file: p9lint reads every line
+                continue
+            lines = self.lines.get(path)
+            if not lines:
+                continue
+            runs, start, previous = [], None, None
+            for line in sorted(lines):
+                if start is None:
+                    start = previous = line
+                elif line == previous + 1:
+                    previous = line
+                else:
+                    runs.append((start, previous))
+                    start = previous = line
+            if start is not None:
+                runs.append((start, previous))
+            specs.append(path + ":" + ",".join(
+                f"{a}-{b}" if a != b else str(a) for a, b in runs))
+        return specs
+
+
+def build_linter(scratch):
+    """The host linter, plus proof the same source still builds for Plan 9."""
+    env = dict(os.environ, CGO_ENABLED="0")
+    host = Path(scratch) / "p9lint"
+    done = subprocess.run(["go", "-C", str(CHECKOUT / "tools/p9lint"), "build", "-o", str(host), "."],
+                          capture_output=True, text=True, env=env)
+    if done.returncode != 0:
+        fail("tools/p9lint does not build:\n" + done.stdout + done.stderr)
+    env["GOOS"], env["GOARCH"] = "plan9", "amd64"
+    done = subprocess.run(["go", "-C", str(CHECKOUT / "tools/p9lint"), "build",
+                           "-o", str(Path(scratch) / "p9lint.plan9"), "."],
+                          capture_output=True, text=True, env=env)
+    if done.returncode != 0:
+        fail("tools/p9lint does not build for GOOS=plan9 GOARCH=amd64, which is the\n"
+             "binary the guest runs:\n" + done.stdout + done.stderr)
+    say("tools/p9lint builds for this host and for plan9/amd64")
+    return host
+
+
+def lint_tests():
+    done = subprocess.run(["go", "-C", str(CHECKOUT / "tools/p9lint"), "test", "./..."],
+                          capture_output=True, text=True,
+                          env=dict(os.environ, CGO_ENABLED="0"))
+    if done.returncode != 0:
+        fail("tools/p9lint tests failed. Each rule must still reject its own failing\n"
+             "fixture, so this is where a loosened rule shows up:\n"
+             + done.stdout + done.stderr)
+    say("tools/p9lint tests pass")
+
+
+def upstream_posix(binary):
+    """Directories that already built for APE at the merge-base."""
+    base = merge_base()
+    listing = git("ls-tree", "-r", "--name-only", base, check=False)
+    if listing.returncode != 0:
+        refuse(f"git ls-tree {base}: {listing.stderr.strip()}")
+    mkfiles = [p for p in listing.stdout.splitlines() if p.endswith("mkfile")]
+    if not mkfiles:
+        refuse(f"no mkfile at {base}, so the upstream APE list cannot be computed")
+    with tempfile.TemporaryDirectory(prefix="9craft-ape-") as scratch:
+        with subprocess.Popen(["git", "-C", str(CHECKOUT), "archive", base, "--", *mkfiles],
+                              stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-x", "-C", scratch], stdin=archive.stdout,
+                           capture_output=True)
+        if archive.returncode:
+            refuse("cannot read the merge-base trees to compute the APE list")
+        listed = subprocess.run([str(binary), "-list-posix", "-root", scratch],
+                                capture_output=True, text=True)
+        if listed.returncode != 0:
+            refuse("p9lint -list-posix: " + listed.stderr.strip())
+        dirs = [d for d in listed.stdout.splitlines() if d.strip()]
+    if not dirs:
+        refuse(f"the APE list at {base} is empty, so every port would look unauthorized")
+    return dirs
+
+
+def lint_changed(binary, change):
+    specs = change.specs()
+    if not specs:
+        say("nothing lintable changed")
+        return
+    dirs = upstream_posix(binary)
+    with tempfile.NamedTemporaryFile("w", suffix=".manifest", delete=False) as manifest:
+        manifest.write("\n".join(specs) + "\n")
+        name = manifest.name
+    try:
+        done = subprocess.run([str(binary), "-root", str(CHECKOUT),
+                               "-upstream-posix", ",".join(dirs), "-manifest", name],
+                              capture_output=True, text=True)
+    finally:
+        os.unlink(name)
+    if done.returncode == 2:
+        fail("p9lint could not run:\n" + done.stderr)
+    if done.returncode != 0:
+        report = "\n".join("    " + line for line in done.stdout.splitlines() if line.strip())
+        fail("p9lint found UNIX/POSIX/GNU habits on the lines this branch changed:\n"
+             + report + "\n"
+             "    Each rule names the Plan 9 replacement; `tools/p9lint -list-rules`\n"
+             "    shows every rule with its replacement.")
+    say(f"p9lint clean on {len(specs)} changed file(s); {len(dirs)} upstream APE directories")
+
+
+def select(binary, mode, paths):
+    """Let p9lint decide what is in scope, rather than a second copy of its policy."""
+    if not paths:
+        return []
+    done = subprocess.run([str(binary), "-root", str(CHECKOUT), mode, *paths],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"p9lint {mode}: {done.stderr.strip()}")
+    return [line for line in done.stdout.splitlines() if line.strip()]
+
+
+def kernel_hash():
+    """Hash the non-doc sys/src/9 sources; a note alone must not rebuild a kernel."""
+    listing = git("ls-files", "-z", "sys/src/9").stdout
+    digest = hashlib.sha256()
+    for rel in sorted(p for p in listing.split("\0") if p and not p.endswith(".md")):
+        path = CHECKOUT / rel
+        if not path.is_file():
+            continue
+        digest.update(rel.encode() + b"\0")
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def kernel_stamp():
+    """The kernel hash of the last pass in this checkout, or "" if there is none."""
+    try:
+        checkout, digest = KERNEL_STAMP.read_text().splitlines()[:2]
+    except (OSError, ValueError):
+        return ""
+    # Keyed by checkout, so a pass in another clone cannot excuse this one.
+    return digest.strip() if checkout.strip() == str(CHECKOUT) else ""
+
+
+def kernel_due(full):
+    if full:
+        return True, "--full was passed"
+    if not (CHECKOUT / "amd64/9pc64").exists():
+        return True, "the runtime kernel is missing; run boot/getbin"
+    current = kernel_hash()
+    if current != kernel_stamp():
+        return True, "non-doc sys/src/9 sources changed since the last passing kernel check"
+    return False, f"same kernel hash as the last pass ({current[:12]})"
+
+
+RC_DRIVER = """cd /root/@GUEST@
+for(f in `{cat list}){
+	rc $f >/dev/null >[2]/tmp/check.err
+	if(! ~ $status '')
+		echo RC-FAIL $f
+	if not
+		echo RC-OK $f
+	if(test -s /tmp/check.err)
+		cat /tmp/check.err
+}
+@STEPS@
+echo CHECK-DONE
+"""
+
+# One group per touched mk(1) directory.  A bare `mk` is what a developer runs,
+# but for an aggregator mkfile such as sys/src/cmd it has no default target and
+# reports success without compiling anything, so each changed object is also
+# built by name.  Both runs share one log and one status.
+MK_STEP = """cd /root/@DIR@
+mk >/tmp/mk.log >[2=1]
+st=$status
+@OBJECTS@echo MK-STATUS @DIR@ $st
+cat /tmp/mk.log
+"""
+
+OBJECT_STEP = """for(o in @LIST@){
+	mk $o >>/tmp/mk.log >[2=1]
+	if(! ~ $status '')
+		if(~ $st '')
+			st=$status
+}
+"""
+
+
+def stage_guest(root, change, dirs, rcs):
+    """Write one wrapper per rc script into the disposable tree the guest serves.
+
+    Real rc(1) has no -n, so a script is parsed by defining it as a function:
+    the file is read in full and none of it runs, because defining a function is
+    only parsing.  Two things make that safe and still exact:
+
+      * two nested functions, so one stray `}` in the script closes only the
+        inner one and the leftover text is still inside the outer function,
+        where it is parsed but never called;
+      * `path=()` on the wrapper's own first line, outside both functions, so it
+        always takes effect and no external command is reachable even if a
+        script closes both functions and its tail did run.
+
+    A script ending on a dangling `|`, `&&` or a backslash continuation cannot
+    be caught this way: rc's grammar lets the next `}` become the missing word.
+    tools/p9lint's rc-dangling rule reports those before the guest sees them.
+    """
+    tmp = root / GUEST
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    (tmp / "rc").mkdir(parents=True)
+    (tmp / "list").write_text("".join(f"rc/{i:05d}.rc\n" for i in range(len(rcs))))
+    for index, rel in enumerate(rcs):
+        body = (CHECKOUT / rel).read_text(errors="replace")
+        if not body.endswith("\n"):
+            body += "\n"
+        (tmp / "rc" / f"{index:05d}.rc").write_text(
+            "path=()\nfn _outer {\nfn _check {\n" + body + "\n}\n}\n")
+    objects = {}
+    for rel in change.c:
+        # The guest is always amd64, where /$objtype/mkfile sets O=6.
+        objects.setdefault(str(Path(rel).parent), []).append(f"6.{Path(rel).stem}")
+    steps = []
+    for directory in dirs:
+        names = sorted(objects.get(directory, ()))
+        build = OBJECT_STEP.replace("@LIST@", " ".join(names)) if names else ""
+        steps.append(MK_STEP.replace("@DIR@", directory).replace("@OBJECTS@", build))
+    return tmp, "\n".join(steps)
+
+
+def preflight():
+    """The guest needs the bootstrapped runtime and the host u9fs server.
+
+    Both are gitignored build output, so a fresh clone has neither.  Checking
+    here turns "the guest never reaches a prompt" into one sentence.
+    """
+    missing = [str(p.relative_to(CHECKOUT)) for p in
+               (CHECKOUT / "amd64/9pc64", CHECKOUT / "amd64/bin/rc",
+                CHECKOUT / "amd64/bin/mk", CHECKOUT / "amd64/bin/6c",
+                CHECKOUT / "boot/u9fs/u9fs")
+               if not p.exists()]
+    if missing:
+        refuse("the guest runtime is incomplete: " + ", ".join(missing) + "\n"
+               "Both are ignored build output, so a fresh clone must make them\n"
+               "once, exactly as boot/qemu and boot/test do it:\n"
+               "    ./boot/getbin               # amd64/{9pc64,bin/rc,bin/mk,bin/6c}\n"
+               "    make -s -C boot/u9fs        # boot/u9fs/u9fs from its makefile")
+
+
+def guest_check(change, dirs, rcs, tcg, timeout):
+    """Parse the touched rc scripts and build the touched C directories."""
+    exec_py = CHECKOUT / "boot/exec"
+    prepared = subprocess.run([str(exec_py), "--prepare"], capture_output=True, text=True)
+    if prepared.returncode != 0:
+        fail("boot/exec --prepare failed:\n" + prepared.stdout + prepared.stderr)
+    root = Path(prepared.stdout.strip())
+    try:
+        _, steps = stage_guest(root, change, dirs, rcs)
+        program = RC_DRIVER.replace("@GUEST@", GUEST).replace("@STEPS@", steps)
+        argv = [str(exec_py), "--root", str(root), "--timeout", str(timeout)]
+        if tcg:
+            argv.append("--tcg")
+        argv += ["--", "-"]
+        done = subprocess.run(argv, input=program, capture_output=True, text=True)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    if done.returncode == 2:
+        fail("the guest did not run:\n" + done.stdout + done.stderr)
+    return done.returncode, done.stdout, [rel for rel in rcs]
+
+
+def report_guest(out, change, dirs, rcs):
+    """Turn the guest transcript into a verdict.
+
+    A compiler warning decides nothing on its own.  What matters is whether the
+    line it names is a line this branch wrote: on a changed line it is a defect,
+    on an untouched one it is pre-existing and only reported.  A failing mk(1)
+    status always fails, whatever the warnings say.
+    """
+    rc_fail, mk_fail, mk_info = [], [], []
+    current, status = None, ""
+
+    seen = set()
+
+    def diagnostic(line):
+        match = DIAG.match(line)
+        if not match:
+            return None
+        rel = os.path.normpath(os.path.join(current, match.group("file")))
+        return rel, int(match.group("line"))
+
+    for line in out.splitlines():
+        if line.startswith("RC-FAIL "):
+            rc_fail.append(line.split(" ", 1)[1])
+            continue
+        if line.startswith("MK-STATUS "):
+            fields = line.split(" ", 2)
+            current = fields[1]
+            status = fields[2].strip() if len(fields) > 2 else ""
+            if status:
+                mk_fail.append(f"{current}: mk(1) failed: {status}")
+            continue
+        if line.startswith("MK-ABSENT "):
+            mk_fail.append(f"{line.split(' ', 1)[1]}: no such directory in the served tree")
+            continue
+        if not current:
+            continue
+        found = diagnostic(line)
+        if found is None:
+            continue
+        rel, number = found
+        # An aggregator mkfile recurses into the directories this check visits
+        # on its own, so the same warning arrives more than once; one is enough.
+        if (rel, line.strip()) in seen:
+            continue
+        seen.add((rel, line.strip()))
+        if change.covers(rel, number):
+            mk_fail.append(f"{rel}:{number}: {line.strip()}\n        this line is "
+                           "yours: fix the warning instead of leaving it behind")
+        else:
+            mk_info.append(f"{rel}:{number}: {line.strip()}")
+
+    if rc_fail:
+        detail = [f"    {rcs[int(Path(name).stem)]}" for name in rc_fail
+                  if int(Path(name).stem) < len(rcs)]
+        fail("Plan 9 rc(1) rejects these touched scripts:\n"
+             + "\n".join(detail) + "\n"
+             "    The error line is the rc message just above. rc(1) is the real\n"
+             "    parser, so this file would fail the moment it ran.")
+    if mk_fail:
+        fail("mk(1) failed, or a warning landed on a changed line:\n    "
+             + "\n    ".join(mk_fail))
+    say(f"guest: {len(rcs)} rc script(s) parse, {len(dirs)} mk(1) directory(ies) build clean")
+    for line in mk_info:
+        say("pre-existing warning on an untouched line, informational: " + line)
+
+
+def kernel_check(full, tcg, timeout):
+    argv = [str(CHECKOUT / "boot/test-kernel"), "--timeout", str(timeout)]
+    if tcg:
+        argv.append("--tcg")
+    say("kernel: building and booting it, this takes a few minutes")
+    done = subprocess.run(argv, capture_output=True, text=True)
+    if done.returncode != 0:
+        fail("boot/test-kernel failed, so the kernel this branch builds does not\n"
+             "boot:\n" + done.stdout + done.stderr)
+    for line in done.stdout.splitlines():
+        if line.startswith("ok "):
+            say(line)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    KERNEL_STAMP.write_text(str(CHECKOUT) + "\n" + kernel_hash() + "\n")
+    say("kernel: rebuilt, booted and recorded")
+
+
+def guest_suite(tcg):
+    """boot/test: the diskless loop, guards and exit codes, end to end."""
+    argv = [str(CHECKOUT / "boot/test")]
+    if tcg:
+        argv.append("--tcg")
+    done = subprocess.run(argv, capture_output=True, text=True)
+    if done.returncode != 0:
+        fail("boot/test failed, so the diskless guest loop this branch ships does\n"
+             "not work:\n" + done.stdout[-4000:] + done.stderr[-2000:])
+    for line in done.stdout.splitlines():
+        if line.startswith("PASS:") or line.startswith("ok "):
+            say("boot/test: " + line)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--full", action="store_true",
+                        help="rebuild and boot the kernel even if its hash is unchanged")
+    parser.add_argument("--tcg", action="store_true", help="run QEMU without KVM")
+    parser.add_argument("--timeout", type=float, default=1800,
+                        help="seconds for each guest run (default 1800)")
+    args = parser.parse_args()
+
+    started = time.monotonic()
+    check_gate()
+    check_local_excludes()
+    lint_tests()
+    change = Change(merge_base())
+    with tempfile.TemporaryDirectory(prefix="9craft-check-") as scratch:
+        binary = build_linter(scratch)
+        lint_changed(binary, change)
+        dirs = select(binary, "-list-dirs", change.c + change.mk)
+        rcs = select(binary, "-list-rc", change.present)
+    say(f"touched: {len(dirs)} mk(1) director(ies), {len(rcs)} rc script(s)")
+
+    # There is no flag that skips these: a run that verified nothing must not be
+    # able to call itself a pass.  The guest half is the only part that proves
+    # rc parses and mk compiles, so it always runs.
+    preflight()
+    if dirs or rcs:
+        code, out, _ = guest_check(change, dirs, rcs, args.tcg, args.timeout)
+        if code == 1:
+            fail("the guest run did not finish:\n" + out[-4000:])
+        report_guest(out, change, dirs, rcs)
+    else:
+        say("guest: nothing to parse or build")
+    guest_suite(args.tcg)
+
+    host = time.monotonic() - started
+    due, why = kernel_due(args.full)
+    if due:
+        say(f"kernel check needed: {why}")
+        kernel_check(args.full, args.tcg, args.timeout)
+    else:
+        say(f"kernel check skipped: {why}")
+    total = time.monotonic() - started
+    print(f"boot/check: PASS in {total:.1f}s (host {host:.1f}s)", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(2)

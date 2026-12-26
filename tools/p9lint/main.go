@@ -27,6 +27,11 @@ Flags:
   -manifest file      read path[:ranges] specs from file ("-" for stdin)
   -json               emit diagnostics as a JSON array
   -list-rules         print every rule with the Plan 9 replacement it names
+  -list-dirs          print the mk(1) build directories the specs touch
+  -list-rc            print the rc scripts the specs touch that ./boot/check
+                      embeds in the guest, where real rc(1) parses them
+  -list-posix         print the directories whose mkfile opts into APE, so
+                      ./boot/check can feed -upstream-posix a tree at merge-base
   -testdata           lint tools/p9lint/testdata (exempt by default)
   -no-exceptions      report findings listed in tools/p9lint/exceptions.txt too
 
@@ -68,6 +73,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	manifest := flags.String("manifest", "", `read path[:ranges] specs from a file ("-" for stdin)`)
 	asJSON := flags.Bool("json", false, "emit diagnostics as a JSON array")
 	listRules := flags.Bool("list-rules", false, "print the rule table")
+	listDirs := flags.Bool("list-dirs", false, "print the touched directories ./boot/check compiles")
+	listPosix := flags.Bool("list-posix", false, "print the directories whose mkfile opts into APE")
+	listRc := flags.Bool("list-rc", false, "print the rc scripts the guest must syntax-check")
 	testdata := flags.Bool("testdata", false, "lint the testdata fixtures too")
 	noExceptions := flags.Bool("no-exceptions", false, "report findings listed in exceptions.txt too")
 	if err := flags.Parse(args); err != nil {
@@ -77,10 +85,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, ruleTable())
 		return 0
 	}
+	if *listPosix {
+		return listPosixDirs(*root, stdout, stderr)
+	}
 
 	cfg := &Config{Root: *root, Upstream: map[string]bool{}, testdata: *testdata, noExceptions: *noExceptions}
 	for _, d := range upstream {
 		cfg.Upstream[d] = true
+	}
+	if len(cfg.Upstream) == 0 {
+		fmt.Fprintf(stderr, "p9lint: warning: no -upstream-posix list: every APE= and pcc directory counts as unauthorized\n")
 	}
 
 	var specs []Spec
@@ -120,6 +134,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if *listDirs {
+		return listBuildDirs(cfg, specs, stdout)
+	}
+	if *listRc {
+		for _, spec := range specs {
+			rel := cfg.rel(spec.Path)
+			if classify(rel, mustRead(spec.Path)) == kindRc && !cfg.Exempt(rel, kindRc) {
+				fmt.Fprintln(stdout, rel)
+			}
+		}
+		return 0
+	}
+
 	var diags []Diagnostic
 	broken := false
 	for _, spec := range specs {
@@ -153,6 +180,88 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// listBuildDirs prints one directory per line: the nearest mkfile directory
+// above each lintable spec.  ./boot/check compiles exactly those, so the
+// decision of which file belongs to which mkfile stays in the linter that
+// already models mkfile ownership.  A directory is printed at most once, in
+// the order it first appears.
+func listBuildDirs(cfg *Config, specs []Spec, stdout io.Writer) int {
+	seen := map[string]bool{}
+	for _, spec := range specs {
+		rel := cfg.rel(spec.Path)
+		kind := classify(rel, mustRead(spec.Path))
+		if kind == kindOther || cfg.Exempt(rel, kind) {
+			continue
+		}
+		dir := path.Dir(rel)
+		if dir == "." {
+			continue
+		}
+		if rel == "boot/profile" {
+			continue // rc(1) but not compiled by mk(1)
+		}
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		fmt.Fprintln(stdout, dir)
+	}
+	return 0
+}
+
+// listPosixDirs prints every directory under root whose mkfile opts into the APE
+// POSIX environment, by `APE=` or by building with pcc(1).  ./boot/check
+// materializes the merge-base mkfiles into a scratch root and runs this there,
+// so what counts as an opt-in stays in the one place that also gates it and
+// p9lint itself never reads Git.
+func listPosixDirs(root string, stdout, stderr io.Writer) int {
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "mkfile" {
+			return nil
+		}
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(src), "\n") {
+			if isAPEDecl(line) || usesPcc(line) {
+				rel, err := filepath.Rel(root, p)
+				if err != nil {
+					return err
+				}
+				dir := path.Dir(filepath.ToSlash(rel))
+				if dir != "." {
+					fmt.Fprintln(stdout, dir)
+				}
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "p9lint: %v\n", err)
+		return 2
+	}
+	return 0
+}
+
+func mustRead(p string) []byte {
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	return data
 }
 
 func fmtFprintEmpty(stdout io.Writer, asJSON bool) {
@@ -332,6 +441,7 @@ func ruleTable() string {
 		{RuleRcRedirect, "rc", ">[2=1]"},
 		{RuleRcFHS, "rc", "/lib, /sys/lib, /rc/bin"},
 		{RuleRcDquote, "rc", "'literal', $\"var, $#var or {block}"},
+		{RuleRcDangling, "rc", "a command after |, &&, ||, ^, > or \\ so the file cannot end mid-statement"},
 		{RuleMkIfeq, "mkfile", "rc if( … ) inside the recipe; <$file to include"},
 		{RuleMkShell, "mkfile", "`{cmd} in a recipe or assignment"},
 		{RuleMkPhony, "mkfile", "target:V:"},

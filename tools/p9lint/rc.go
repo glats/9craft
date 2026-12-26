@@ -23,6 +23,7 @@ type rcScan struct {
 	cmdsub  []int
 	status  []int
 	arglist []int
+	dangl   []int
 	hasbang bool
 }
 
@@ -86,6 +87,9 @@ func lintRc(c *Config, file, rel string, src []byte, mode fs.FileMode) []Diagnos
 	}
 	for _, line := range s.arglist {
 		add(line, RuleRcArgs, "`$@` is bourne: rc calls the argument list `$*`, and `$#*` counts it")
+	}
+	for _, line := range s.dangl {
+		add(line, RuleRcDangling, "the file ends on a dangling `|`, `&&`, `||`, `^`, `>` or `\\`: rc reads the following `}` as the next word, so this is a syntax error only `rc` reports (rc(1), Grammar)")
 	}
 
 	locally := declaredFns(src)
@@ -297,7 +301,54 @@ func lexRc(src []byte) rcScan {
 			atWordStart = false
 		}
 	}
+	if line, ok := danglingTail(src); ok {
+		s.dangl = append(s.dangl, line)
+	}
 	return s
+}
+
+// danglingTail reports the line where the file ends on an operator that needs a
+// command after it.  rc joins the line to whatever follows, and when the file is
+// embedded in a function the closing brace becomes the next word, so the parse
+// succeeds and the defect only shows as a runtime syntax error.  Checking the
+// last significant byte catches it without relying on the parser.
+func danglingTail(src []byte) (int, bool) {
+	i := len(src)
+	for i > 0 && (src[i-1] == '\n' || src[i-1] == ' ' || src[i-1] == '\t' || src[i-1] == '\r') {
+		i--
+	}
+	// A trailing comment ends the last statement safely: only its own line
+	// matters, and a `#` before any operator makes that operator part of it.
+	for j := i; j > 0; j-- {
+		if src[j-1] != '\n' {
+			continue
+		}
+		candidate := src[j:i]
+		if strings.HasPrefix(strings.TrimSpace(string(candidate)), "#") {
+			return 0, false
+		}
+		break
+	}
+	for i > 0 && (src[i-1] == '\n' || src[i-1] == ' ' || src[i-1] == '\t' || src[i-1] == '\r') {
+		i--
+	}
+	if i == 0 {
+		return 0, false
+	}
+	line := 1 + strings.Count(string(src[:i]), "\n")
+	switch {
+	case src[i-1] == '\\':
+		return line, true
+	case src[i-1] == '|':
+		return line, true
+	case src[i-1] == '^':
+		return line, true
+	case src[i-1] == '>':
+		return line, true
+	case i >= 2 && src[i-1] == '&' && src[i-2] == '&':
+		return line, true
+	}
+	return 0, false
 }
 
 // rcDquoteRegion reports whether the `"` at start is bourne quoting rather

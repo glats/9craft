@@ -277,6 +277,20 @@ func TestRcDquote(t *testing.T) {
 	wantClean(t, check(t, cfg, fixture("rc/dquote/ok.rc")))
 }
 
+func TestRcDangling(t *testing.T) {
+	cfg := newConfig(t)
+	diags := check(t, cfg, fixture("rc/dangling/fail.rc"))
+	wantRule(t, diags, RuleRcDangling)
+	wantClean(t, check(t, cfg, fixture("rc/dangling/ok.rc")))
+	// A trailing comment closes the statement, so the operator is inside it.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "commented.rc")
+	if err := os.WriteFile(path, []byte("echo a |\n# not an operator\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantClean(t, check(t, cfg, Spec{Path: path}))
+}
+
 func TestRcNativeFixtures(t *testing.T) {
 	cfg := newConfig(t)
 	for _, name := range []string{"rc/native/profile", "rc/native/heredoc.rc", "rc/native/mkextract-fn.rc"} {
@@ -479,7 +493,7 @@ func TestRuleTableNamesReplacements(t *testing.T) {
 		RulePlatform, RuleSpaceIndent, RuleSlash, RuleCmpZero,
 		RuleRcShebang, RuleRcExport, RuleRcDollarPar, RuleRcBracket,
 		RuleRcBashWord, RuleRcStatus, RuleRcArgs, RuleRcBraceVar,
-		RuleRcRedirect, RuleRcFHS, RuleRcDquote,
+		RuleRcRedirect, RuleRcFHS, RuleRcDquote, RuleRcDangling,
 		RuleMkIfeq, RuleMkShell, RuleMkPhony, RuleMkTarget, RuleMkPrereq,
 		RuleMkVar, RuleMkPosix,
 	} {
@@ -498,7 +512,7 @@ func TestDiagnosticNamesReplacement(t *testing.T) {
 		"rc/shebang/fail.rc", "rc/export/fail.rc", "rc/dollar-paren/fail.rc",
 		"rc/bracket/fail.rc", "rc/bash-keyword/fail.rc", "rc/status/fail.rc",
 		"rc/args/fail.rc", "rc/brace-var/fail.rc", "rc/redirect/fail.rc",
-		"rc/fhs/fail.rc", "rc/dquote/fail.rc",
+		"rc/fhs/fail.rc", "rc/dquote/fail.rc", "rc/dangling/fail.rc",
 		"mk/ifeq/fail/mkfile", "mk/shell/fail/mkfile", "mk/phony/fail/mkfile",
 		"mk/target/fail/mkfile", "mk/prereq/fail/mkfile", "mk/dollar-paren/fail/mkfile",
 	} {

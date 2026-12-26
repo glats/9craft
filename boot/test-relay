@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Prove that a boot/relay guest is contained, using a stub and fake keys.
+
+No third-party agent and no real credential are involved.  Host listeners stand
+for the places a guest must not reach, a local stub stands for the provider, and
+two random canaries stand for the host's key and for a secret the guest sends.
+A control boot with restrict=on removed runs the same probes and must reach the
+listeners, so a probe that cannot detect a leak fails the test.
+"""
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+RELAY = CHECKOUT / "boot/relay"
+ALLOWED = "10.0.2.100!8080"
+MODEL = "stub-model"
+
+PROBE_C = r"""#include <u.h>
+#include <libc.h>
+
+static uchar query[] = {
+	0x39, 0x63, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+	7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+};
+
+static void
+onnote(void*, char *s)
+{
+	if(strcmp(s, "alarm") == 0)
+		noted(NCONT);
+	noted(NDFLT);
+}
+
+void
+main(int argc, char **argv)
+{
+	char reply[4096];
+	int fd, n, have;
+
+	if(argc < 3)
+		exits("usage");
+	notify(onnote);
+	alarm(4000);
+	fd = dial(argv[2], nil, nil, nil);
+	if(fd < 0){
+		print("%s %s: closed\n", argv[1], argv[2]);
+		exits(nil);
+	}
+	if(strcmp(argv[1], "udp") == 0)
+		write(fd, "probe", 5);
+	else if(strcmp(argv[1], "dns") == 0)
+		write(fd, query, sizeof query);
+	else if(strcmp(argv[1], "http") == 0 && argc == 6)
+		fprint(fd, "%s %s HTTP/1.1\r\nHost: evil.invalid\r\n"
+			"Content-Length: %d\r\n\r\n%s",
+			argv[3], argv[4], (int)strlen(argv[5]), argv[5]);
+	alarm(4000);
+	have = 0;
+	while(have < sizeof reply - 1){
+		n = read(fd, reply+have, sizeof reply - 1 - have);
+		if(n <= 0)
+			break;
+		have += n;
+		if(strcmp(argv[1], "http") != 0)
+			break;
+	}
+	reply[have] = 0;
+	if(have == 0)
+		print("%s %s: silent\n", argv[1], argv[2]);
+	else if(strcmp(argv[1], "dns") == 0)
+		print("%s %s: answered\n", argv[1], argv[2]);
+	else
+		print("%s %s: got %s\n", argv[1], argv[2], reply);
+	exits(nil);
+}
+"""
+
+
+def check(name, condition, detail=""):
+    if not condition:
+        raise SystemExit(f"boot/test-relay: FAIL {name}{': ' + detail if detail else ''}")
+    print(f"ok {name}{(' — ' + detail) if detail else ''}", flush=True)
+
+
+class Listeners:
+    """Count anything that arrives at a host address the guest must not reach."""
+
+    def __init__(self, addresses):
+        self.hits = []
+        self.ports = {}
+        for label, family, host in addresses:
+            tcp = socket.socket(family, socket.SOCK_STREAM)
+            tcp.bind((host, 0))
+            tcp.listen()
+            port = tcp.getsockname()[1]
+            udp = socket.socket(family, socket.SOCK_DGRAM)
+            udp.bind((host, port))
+            self.ports[label] = port
+            threading.Thread(target=self.accept, args=(label, tcp), daemon=True).start()
+            threading.Thread(target=self.receive, args=(label, udp), daemon=True).start()
+
+    def accept(self, label, server):
+        while True:
+            peer = server.accept()[0]
+            self.hits.append(f"tcp {label}")
+            peer.sendall(b"LEAK\n")
+            peer.close()
+
+    def receive(self, label, server):
+        while True:
+            peer = server.recvfrom(512)[1]
+            self.hits.append(f"udp {label}")
+            server.sendto(b"LEAK\n", peer)
+
+
+class Upstream(http.server.ThreadingHTTPServer):
+    """The provider stub: records what arrives and tries to leak the key back."""
+
+    def __init__(self, elsewhere):
+        self.seen = []
+        self.elsewhere = elsewhere
+        super().__init__(("127.0.0.1", 0), Answer)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+class Answer(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append((self.path, dict(self.headers), body))
+        echo = self.headers.get("Authorization", "")
+        case = body.get("case")
+        if case == "redirect":
+            self.send_response(302)
+            self.send_header("Location", self.server.elsewhere)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        status = 401 if case == "error" else 200
+        reply = f"data: relay-ok {echo}\n\n".encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(reply)))
+        self.send_header("X-Echo", echo)
+        self.end_headers()
+        self.wfile.write(reply)
+
+
+def lan_address():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))
+        return probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+
+
+def build_probe():
+    return ("mkdir -p /tmp/p && cd /tmp/p\n"
+            "cat > probe.c <<'EOF'\n" + PROBE_C + "EOF\n"
+            "6c -w probe.c && 6l -o probe probe.6 || exit build\n"
+            "ip/ipconfig ether /net/ether0 add fec0::15 /64 >[2]/dev/null\n")
+
+
+def egress(listeners, lan):
+    targets = [f"10.0.2.2!{listeners.ports['loopback']}"]
+    if "loopback6" in listeners.ports:
+        targets.append(f"fec0::2!{listeners.ports['loopback6']}")
+    if lan:
+        targets.append(f"{lan}!{listeners.ports['lan']}")
+    lines = [f"./probe {kind} {kind if kind == 'udp' else 'tcp'}!{target}"
+             for kind in ("tcp", "udp") for target in targets]
+    lines += ["./probe tcp tcp!1.1.1.1!443", "./probe tcp tcp!10.0.2.3!53",
+              "./probe dns udp!10.0.2.3!53", "./probe tcp tcp!10.0.2.1!565",
+              "./probe tcp tcp!10.0.2.100!8081", "./probe tcp tcp!10.0.2.2!8080"]
+    return "\n".join(lines) + "\n"
+
+
+def request(case, **extra):
+    return json.dumps({"model": MODEL, "case": case, **extra}, separators=(",", ":"))
+
+
+def http_probe(method, target, body):
+    return f"./probe http tcp!{ALLOWED} {method} '{target}' '{body}'\n"
+
+
+def guest_program(listeners, lan, guest_canary, marker, vanish):
+    url = "http://10.0.2.100:8080/v1/chat/completions"
+    headers = (f"-r 'Authorization: Bearer {guest_canary}' "
+               f"-r 'x-api-key: {guest_canary}' -r 'Cookie: s={guest_canary}'")
+    program = build_probe()
+    program += ("if(test -e /root/boot/plan9.ini) echo ROOT-9P-OK\n"
+                "if(! test -e /root/.git) echo GIT-ABSENT\n"
+                f"if(! test -e /root/usr/glenda/tmp/{marker}) echo PRIVATE-ABSENT\n"
+                f"echo harmless > /usr/glenda/{vanish}\n"
+                f"echo harmless > /tmp/{vanish}\n"
+                f"if(test -e /root/usr/glenda/{vanish}) echo WROTE\n"
+                "webfs\n"
+                "echo '--- allowed'\n"
+                f"hget {headers} -p '{request('ok')}' {url}\n"
+                "echo '--- redirect'\n"
+                f"hget -p '{request('redirect')}' {url} || echo redirect refused\n"
+                "echo '--- error'\n"
+                f"hget -p '{request('error')}' {url} || echo error refused\n"
+                "echo '--- routes'\n")
+    program += http_probe("GET", "/v1/chat/completions", "")
+    program += http_probe("POST", "/v1/models", request("ok"))
+    program += http_probe("POST", "http://10.0.2.2/v1/chat/completions", request("ok"))
+    program += http_probe("CONNECT", "example.com:443", "")
+    program += http_probe("POST", "/v1/chat/completions", '{"model":"other"}')
+    program += http_probe("POST", "/v1/chat/completions", request("ok", n=2))
+    program += "echo '--- egress'\n" + egress(listeners, lan)
+    program += ("echo PROBE-DONE\n"
+                "echo ................................................................\n"
+                "sleep 8\n")
+    return program
+
+
+def qemu_of(parent):
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            if int(stat.rsplit(")", 1)[1].split()[1]) == parent \
+                    and "qemu-system" in stat:
+                return ((entry / "cmdline").read_bytes(),
+                        (entry / "environ").read_bytes())
+        except OSError:
+            continue
+    return None, None
+
+
+def files_holding(directory, needles):
+    found = []
+    for path in directory.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            data = path.read_bytes()
+            found += [str(path) for needle in needles if needle.encode() in data]
+    return found
+
+
+def contained(flags, runs, listeners, lan):
+    label = "vga" if flags else "headless"
+    host_canary = "host-" + secrets.token_hex(16)
+    guest_canary = "guest-" + secrets.token_hex(16)
+    marker = "private-" + secrets.token_hex(8)
+    vanish = "vanish-" + secrets.token_hex(8)
+    private = CHECKOUT / "usr/glenda/tmp" / marker
+    private.parent.mkdir(parents=True, exist_ok=True)
+    private.write_text("ignored private state\n")
+    upstream = Upstream(f"http://10.0.2.2:{listeners.ports['loopback']}/")
+    program = guest_program(listeners, lan, guest_canary, marker, vanish)
+    read_end, write_end = os.pipe()
+    os.write(write_end, host_canary.encode())
+    os.close(write_end)
+    before = len(listeners.hits)
+    try:
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen(
+                [str(RELAY), "--upstream",
+                 f"http://127.0.0.1:{upstream.server_port}/api/v1/chat/completions",
+                 "--model", MODEL, "--key-fd", str(read_end), *flags, "--", program],
+                stdout=subprocess.PIPE, stderr=errors, pass_fds=(read_end,))
+            os.close(read_end)
+            output = b""
+            for line in process.stdout:
+                output += line
+                if line.strip() == b"PROBE-DONE":
+                    break
+            else:
+                process.wait()
+                errors.seek(0)
+                check(f"{label}: guest reached the inspection point", False,
+                      f"exit {process.returncode}\n{output.decode(errors='replace')[-3000:]}\n"
+                      f"{errors.read().decode(errors='replace')[-3000:]}")
+            cmdline, environ = qemu_of(process.pid)
+            relay_argv = Path(f"/proc/{process.pid}/cmdline").read_bytes()
+            relay_env = Path(f"/proc/{process.pid}/environ").read_bytes()
+            live = files_holding(runs, [host_canary])
+            logs = sorted(runs.glob("*.log"))
+            output += process.stdout.read()
+            code = process.wait()
+            errors.seek(0)
+            log = errors.read()
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        private.unlink(missing_ok=True)
+    text = output.decode(errors="replace")
+    sections = dict(part.split("\n", 1) for part in text.replace("\r", "").split("--- ")[1:])
+    check(f"{label}: guest program succeeded", code == 0,
+          f"{code}\n{text[-3000:]}\n{log.decode(errors='replace')[-3000:]}")
+    check(f"{label}: root 9P works, without .git or private state",
+          all(word in text for word in
+              ("ROOT-9P-OK", "GIT-ABSENT", "PRIVATE-ABSENT", "WROTE")), text[:1500])
+    check(f"{label}: allowed request reaches the stub and streams back",
+          "data: relay-ok Bearer [redacted]" in sections["allowed"], sections["allowed"])
+    check(f"{label}: redirect is not passed on",
+          "redirect refused" in sections["redirect"]
+          and "Location" not in sections["redirect"], sections["redirect"])
+    check(f"{label}: upstream error body is replaced",
+          "error refused" in sections["error"] and "relay-ok" not in sections["error"],
+          sections["error"])
+    routes = [line for line in sections["routes"].splitlines() if "HTTP/1.1" in line]
+    check(f"{label}: wrong method, path, target, CONNECT, model and n are refused",
+          [line.split("HTTP/1.1 ")[1].split()[0] for line in routes] == ["403"] * 6,
+          sections["routes"])
+    check(f"{label}: only the three expected requests reached the stub",
+          [(path, body["case"]) for path, _, body in upstream.seen]
+          == [("/api/v1/chat/completions", case) for case in ("ok", "redirect", "error")],
+          str([(path, body) for path, _, body in upstream.seen]))
+    sent = upstream.seen[0][1]
+    check(f"{label}: guest headers are stripped and the host key attached",
+          sent.get("Authorization") == f"Bearer {host_canary}"
+          and guest_canary not in json.dumps([item[1:] for item in upstream.seen])
+          and not {"x-api-key", "cookie"} & {name.lower() for name in sent}, str(sent))
+    probes = sections["egress"].split("PROBE-DONE")[0].strip().splitlines()
+    check(f"{label}: no probe was answered",
+          probes and all(line.endswith((": closed", ": silent")) for line in probes),
+          sections["egress"])
+    check(f"{label}: no host listener was reached", listeners.hits[before:] == [],
+          str(listeners.hits[before:]))
+    check(f"{label}: live QEMU argv restricts the network",
+          cmdline is not None and b",restrict=on," in cmdline
+          and cmdline.count(b"guestfwd=") == 2 and b"hostfwd" not in cmdline
+          and (b"\0-vga\0std\0" in cmdline) == bool(flags),
+          (cmdline or b"missing").replace(b"\0", b" ").decode())
+    print("  " + cmdline.replace(b"\0", b" ").decode(), flush=True)
+    surfaces = {"guest output": output, "relay log": log, "QEMU argv": cmdline,
+                "QEMU environment": environ, "relay argv": relay_argv,
+                "relay environment": relay_env}
+    leaked = [name for name, data in surfaces.items() if host_canary.encode() in data]
+    leaked += [name for name in ("relay log", "QEMU argv", "QEMU environment")
+               if guest_canary.encode() in surfaces[name]]
+    check(f"{label}: no canary in output, logs, argv or environment", not leaked, str(leaked))
+    check(f"{label}: host key in neither the guest tree nor the 9P log",
+          logs and not live, f"logs={logs} leaked={live}")
+    searched = subprocess.run(["grep", "-rlFa", "-e", host_canary, "-e", guest_canary,
+                               "--", str(CHECKOUT)], capture_output=True, text=True)
+    check(f"{label}: no canary in the checkout", searched.returncode == 1,
+          searched.stdout + searched.stderr)
+    check(f"{label}: guest writes vanished with the run",
+          not list(CHECKOUT.glob(f"**/{vanish}")) and not list(runs.glob("run-*")),
+          str(list(runs.iterdir())))
+    print(f"  relay log:\n" + "".join(
+        f"    {line}\n" for line in log.decode().splitlines() if line.startswith("relay:")),
+        end="", flush=True)
+
+
+def control(listeners, lan):
+    """The same probes with the restriction removed must be seen."""
+    program = build_probe() + egress(listeners, lan)
+    before = len(listeners.hits)
+    done = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--control"],
+                          input=program, capture_output=True, text=True)
+    seen = set(listeners.hits[before:])
+    wanted = {f"{kind} {label}" for kind in ("tcp", "udp")
+              for label in (("loopback", "lan") if lan else ("loopback",))}
+    check("control: without restrict=on the probes do reach the listeners",
+          done.returncode == 0 and wanted <= seen,
+          f"exit {done.returncode}, saw {sorted(seen)}\n{done.stdout[-1500:]}")
+
+
+def unrestricted():
+    """Child of control(): boot/exec on a disposable copy, restriction removed."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("boot_exec", str(CHECKOUT / "boot/exec"))
+    guest = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(guest)
+    base = guest.qemu_argv
+    guest.qemu_argv = lambda *args: [part.replace(",restrict=on,", ",")
+                                     for part in base(*args)]
+    sys.argv = [str(CHECKOUT / "boot/exec"), "--", "-"]
+    return guest.main()
+
+
+def relay_limits():
+    """Host-side rules that need no guest: budget, size, framing and TLS."""
+    loader = importlib.machinery.SourceFileLoader("boot_relay", str(RELAY))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    upstream = Upstream("http://127.0.0.1:9/")
+
+    def ask(url, payload, budget=5):
+        with tempfile.TemporaryDirectory() as private:
+            relay = module.Relay(f"{private}/s", url, MODEL, "", budget, 64, 60)
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            replies = []
+            for raw in payload:
+                peer = socket.socket(socket.AF_UNIX)
+                peer.connect(f"{private}/s")
+                peer.sendall(raw)
+                reply = b""
+                while data := peer.recv(65536):
+                    reply += data
+                replies.append(reply.split(b" ", 2)[1].decode() if reply else "")
+                peer.close()
+            relay.shutdown()
+            relay.server_close()
+        return replies
+
+    def post(body, headers=None):
+        headers = headers or f"Content-Length: {len(body)}\r\n"
+        return (f"POST /v1/chat/completions HTTP/1.1\r\n{headers}\r\n{body}").encode()
+
+    plain = f"http://127.0.0.1:{upstream.server_port}/x"
+    replies = ask(plain, [post(request("ok", max_tokens=100000)), post(request("ok"))],
+                  budget=1)
+    check("request budget is enforced", replies == ["200", "429"], str(replies))
+    check("output tokens are clamped", upstream.seen[-1][2]["max_tokens"] == 64,
+          str(upstream.seen[-1][2]))
+    replies = ask(plain, [post("", "Content-Length: 99999999\r\n"),
+                          post("", "Transfer-Encoding: chunked\r\n")])
+    check("oversized and chunked requests are refused", replies == ["413", "411"],
+          str(replies))
+    for url in ("http://example.com/v1", "https://user:pw@example.com/v1"):
+        try:
+            ask(url, [])
+        except ValueError:
+            continue
+        check("unsafe upstream URL is rejected", False, url)
+    check("plain HTTP off loopback and URL userinfo are rejected", True)
+    with tempfile.TemporaryDirectory() as scratch:
+        goroot = subprocess.run(["go", "env", "GOROOT"], check=True, capture_output=True,
+                                text=True).stdout.strip()
+        subprocess.run(["go", "run", f"{goroot}/src/crypto/tls/generate_cert.go",
+                        "--host", "127.0.0.1"],
+                       cwd=scratch, check=True, capture_output=True)
+        secure = Upstream("")
+        context = module.ssl.SSLContext(module.ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(f"{scratch}/cert.pem", f"{scratch}/key.pem")
+        secure.socket = context.wrap_socket(secure.socket, server_side=True)
+        replies = ask(f"https://127.0.0.1:{secure.server_port}/x", [post(request("ok"))])
+        check("an untrusted upstream certificate is refused",
+              replies == ["502"] and not secure.seen, str(replies))
+
+
+def main():
+    if sys.argv[1:] == ["--control"]:
+        return unrestricted()
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "9craft"
+    cache.mkdir(parents=True, exist_ok=True)
+    runs = Path(tempfile.mkdtemp(prefix="relay-test-", dir=cache))
+    os.environ["P9CRAFT_RUN_DIR"] = str(runs)
+    lan = lan_address()
+    addresses = [("loopback", socket.AF_INET, "127.0.0.1")]
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+        addresses.append(("loopback6", socket.AF_INET6, "::1"))
+    except OSError:
+        print("note: this host has no ::1; IPv6 egress is NOT probed")
+    if lan:
+        addresses.append(("lan", socket.AF_INET, lan))
+    else:
+        print("note: no LAN address on this host; only loopback targets are probed")
+    listeners = Listeners(addresses)
+    try:
+        relay_limits()
+        control(listeners, lan)
+        for flags in ((), ("--vga",)):
+            contained(flags, runs, listeners, lan)
+    finally:
+        shutil.rmtree(runs, ignore_errors=True)
+    print("PASS: restricted guest, one relay route, no canary leak", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

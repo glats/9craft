@@ -25,7 +25,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 0 (Stage 1) — Agentic Base, Isolated VM Loop, Self-Built Kernel, and Anti-Slop Linter (`rog`)
 
-- Status: selected and expanded in `odd/tasks/delivery-0-agentic-base.md`.
+- Status: accepted.
 - Deliverables:
   1. Clean fork base anchored to the `git://git.9front.org/plan9front/9front` (`front`) commit matching the pinned bootstrap amd64 ISO (verified against ISO `/sys/src`), with ISO-coupled merge sync policy, `CREDITS.md`, `LICENSE`, and strict `.gitignore`.
   2. Diskless QEMU/KVM + `boot/u9fs/` 9P workflow (`boot/getbin`, `boot/qemu`, `boot/test`, `boot/test-kernel`, `boot/exec [--write] -- '<rc>'`) running by default on a reflink disposable copy on the same filesystem as the checkout (`${XDG_CACHE_HOME:-$HOME/.cache}/9craft/runs/`, excluding `.git`, cleaned up on exit and PID/lock-safely purged of crashed runs at startup), plus explicit checkout-write mode with `.git` hidden/denied inside `u9fs`.

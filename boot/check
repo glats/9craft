@@ -111,9 +111,10 @@ def gate_signer(tag):
     if kind.returncode != 0 or kind.stdout.strip() != "tag":
         return "unsigned (a lightweight tag: the approval rests on the tag move alone)"
     done = git("tag", "-v", TAG, check=False)
-    for line in done.stdout.splitlines():
-        if "Good signature" in line:
-            return line.strip()
+    if done.returncode == 0:
+        for line in (done.stdout + done.stderr).splitlines():
+            if "Good signature" in line:
+                return line.strip()
     return "a signed tag whose signature does NOT verify"
 
 

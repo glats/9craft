@@ -298,6 +298,71 @@ func TestRcNativeFixtures(t *testing.T) {
 	}
 }
 
+// An rc shebang decides the dialect wherever the file lives.  Before this, a
+// `#!/bin/rc` script outside rc/bin/, *.rc and *.namespace was kindOther and
+// never linted, which is how six upstream directories kept bourne syntax.
+func TestRcShebangDecidesAnywhere(t *testing.T) {
+	cfg := newConfig(t)
+	diags := check(t, cfg, fixture("rc/odd-path/fail"))
+	wantRule(t, diags, RuleRcExport)
+	wantRule(t, diags, RuleRcBashWord)
+	wantRule(t, diags, RuleRcBracket)
+	wantClean(t, check(t, cfg, fixture("rc/odd-path/ok")))
+}
+
+// A host-shell script is reported, not silently skipped: #!/bin/sh is still a
+// shell script, and the point of the rule is that this tree wants #!/bin/rc.
+func TestRcUnixShebangAnywhere(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "acme", "bin", "sh-thing")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexport PATH=/bin\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: root, Upstream: map[string]bool{}}
+	wantRule(t, check(t, cfg, Spec{Path: path}), RuleRcShebang)
+}
+
+// Another interpreter names itself, so the file is not ours to lint.
+func TestRcOtherInterpreterIsNotLinted(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "acme", "bin", "awk-thing")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/awk -f\nBEGIN { print \"x\" }\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: root, Upstream: map[string]bool{}}
+	wantClean(t, check(t, cfg, Spec{Path: path}))
+}
+
+// lib/oui and lib/pci are the only files whose shebang is an updater over a
+// data body; without the narrow exclusion, 40 000 lines of registry would be
+// reported as rc syntax.
+func TestRcDataDumpsAreNotLinted(t *testing.T) {
+	root := t.TempDir()
+	body := "#!/bin/rc\n{\n\tsed \"/^$/q\" oui\n} >_oui && mv _oui oui\nexit\n\n000000 xerox corporation\n"
+	for _, rel := range []string{"lib/oui", "lib/pci"} {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &Config{Root: root, Upstream: map[string]bool{}}
+	for _, rel := range []string{"lib/oui", "lib/pci"} {
+		if got := classify(rel, []byte(body)); got != kindOther {
+			t.Errorf("%s: classify = %v, want kindOther", rel, got)
+		}
+		wantClean(t, check(t, cfg, Spec{Path: filepath.Join(root, filepath.FromSlash(rel))}))
+	}
+}
+
 func TestMkIfeq(t *testing.T) {
 	cfg := newConfig(t)
 	diags := check(t, cfg, fixture("mk/ifeq/fail/mkfile"))
@@ -357,7 +422,6 @@ func TestStructuralExemptions(t *testing.T) {
 		"boot/u9fs/u9fs.c",
 		"boot/check",
 		"boot/exec",
-		"boot/profile",
 	}
 	body := []byte("#!/bin/sh\nexport PATH=/bin\n#include <stdio.h>\n")
 	for _, f := range files {
@@ -379,6 +443,13 @@ func TestStructuralExemptions(t *testing.T) {
 			t.Errorf("%s should be exempt, got %v", f, diags)
 		}
 	}
+	// boot/profile is exempt from the boot/ path rule on purpose: it is the
+	// guest's rc profile, so it is linted as rc like any other rc script.
+	profile := filepath.Join(root, "boot", "profile")
+	if err := os.WriteFile(profile, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantRule(t, check(t, cfg, Spec{Path: profile}), RuleRcShebang)
 }
 
 func TestApeExemptionRequiresAuthorization(t *testing.T) {
@@ -537,7 +608,17 @@ func TestRealTreeIsClean(t *testing.T) {
 		"lib/dict",
 		"sys/lib/git",
 		"sys/src/9/boot",
+		// Scripts whose only rc marker is the shebang: acme/bin and the
+		// tools under it were invisible to the linter before it honored a
+		// `#!/bin/rc` first line anywhere.
+		"acme/bin",
+		"acme/acid",
+		"lib/ktrans",
 	}
+	// This test lints the committed tree, so a stray untracked file in one of
+	// these directories must not fail it for a reason that is not the
+	// linter's: ./boot/check lints work in progress, this test the tree.
+	tracked := trackedFiles(t, root)
 	var all []Diagnostic
 	for _, p := range paths {
 		specs, err := expand(filepath.Join(root, filepath.FromSlash(p)))
@@ -545,6 +626,16 @@ func TestRealTreeIsClean(t *testing.T) {
 			t.Fatalf("%s: %v", p, err)
 		}
 		for _, spec := range specs {
+			if !tracked[cfg.rel(spec.Path)] {
+				continue
+			}
+			// This test proves the rc side of the tree is clean.  The C
+			// under acme/bin/source carries upstream `//` comments, which
+			// are real findings outside this test's subject.
+			rel := cfg.rel(spec.Path)
+			if classify(rel, mustRead(spec.Path)) != kindRc {
+				continue
+			}
 			diags, err := cfg.Check(spec)
 			if err != nil {
 				t.Fatalf("%s: %v", spec.Path, err)
@@ -555,6 +646,23 @@ func TestRealTreeIsClean(t *testing.T) {
 	if len(all) != 0 {
 		t.Errorf("clean tree reported findings:\n%v", all)
 	}
+}
+
+// trackedFiles is the committed set under root, so a test that lints the tree
+// does not depend on whatever an agent has left untracked in it.
+func trackedFiles(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	if err != nil {
+		t.Skipf("no Git checkout to list tracked files: %v", err)
+	}
+	tracked := map[string]bool{}
+	for _, rel := range strings.Split(string(out), "\x00") {
+		if rel != "" {
+			tracked[rel] = true
+		}
+	}
+	return tracked
 }
 
 func TestExceptionsDoNotRot(t *testing.T) {

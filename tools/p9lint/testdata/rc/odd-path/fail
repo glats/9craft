@@ -1,0 +1,6 @@
+#!/bin/rc
+# an rc script outside rc/bin/, *.rc and *.namespace: the shebang decides
+export FOO=bar
+if [ -f /lib/ndb/local ]; then
+	echo yes >[2=1]
+fi

@@ -1,0 +1,6 @@
+#!/bin/rc
+# the same odd location, correct rc
+if(~ $#* 0)
+	echo no arguments
+if not
+	echo $#*

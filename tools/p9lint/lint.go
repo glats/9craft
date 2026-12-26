@@ -120,6 +120,15 @@ var rcByPath = map[string]bool{
 	"boot/profile": true,
 }
 
+// dataDumps carry a `#!/bin/rc` updater head over a plain-text database, so the
+// shebang names the generator and the rest of the file is registry text.  They
+// are the only exception to "an rc shebang means rc": linting their bodies as
+// shell would report tens of thousands of lines of data as syntax.
+var dataDumps = map[string]bool{
+	"lib/oui": true,
+	"lib/pci": true,
+}
+
 // Exempt reports whether rel is deliberately outside the lint: vendored APE and
 // UNIX trees, the fixtures, host-side boot scripts, and ODD task records.  It is
 // exported so ./boot/check decides what to parse inside the guest by the same
@@ -133,7 +142,10 @@ func (c *Config) Exempt(rel string, k fileKind) bool {
 	if !c.testdata && (rel == "tools/p9lint/testdata" || strings.HasPrefix(rel, "tools/p9lint/testdata/")) {
 		return true
 	}
-	if k != kindRc && (rel == "boot" || strings.HasPrefix(rel, "boot/")) {
+	// boot/ is the host harness, written for the host shell (qemu is bash,
+	// check and test are python), so it is exempt by path.  boot/profile is
+	// the one rc file there: boot/mkdirs installs it as the guest's profile.
+	if !rcByPath[rel] && (rel == "boot" || strings.HasPrefix(rel, "boot/")) {
 		return true
 	}
 	if strings.HasPrefix(rel, "odd/") {
@@ -300,11 +312,12 @@ func (c *Config) rel(p string) string {
 	return filepath.ToSlash(r)
 }
 
-// classify decides which dialect a file is written in.  A shebang only counts
-// when the file is also in an rc location (rc/bin/**, *.rc, *.namespace, or the
-// one explicit path), because lib/oui and lib/pci carry a `#!/bin/rc` updater
-// head over a plain-text database; calling those rc would mean linting 40 000
-// lines of registry as shell, so their rc-ness is the location, not the line.
+// classify decides which dialect a file is written in.  The shebang decides it
+// wherever the file lives: a `#!/bin/rc` first line is the interpreter rc(1)
+// runs, so a script in an odd directory is still rc and must be linted as such.
+// A `#!/bin/sh` file is rc-shaped too, so lintRc can report the shebang; another
+// interpreter names itself and is not ours.  The data dumps above are the one
+// exception, because there the shebang heads an updater over a database body.
 func classify(rel string, src []byte) fileKind {
 	base := path.Base(rel)
 	switch path.Ext(base) {
@@ -321,13 +334,20 @@ func classify(rel string, src []byte) fileKind {
 		case strings.HasPrefix(head, "/*"), strings.HasPrefix(head, "#include"):
 			return kindOther
 		}
-		return kindRc
 	}
-	if !rcByPath[rel] && !strings.HasPrefix(rel, "rc/bin/") && !strings.HasSuffix(rel, ".namespace") {
+	if dataDumps[rel] {
 		return kindOther
 	}
 	switch sh := shebang(src); {
-	case sh == "", sh == "/bin/rc":
+	case sh == "/bin/rc":
+		return kindRc
+	case unixShells[sh]:
+		return kindRc // the wrong shell for this tree, but a shell script: report it
+	case sh != "":
+		return kindOther // another interpreter names itself; not ours to lint
+	}
+	if path.Ext(base) == ".rc" || rcByPath[rel] ||
+		strings.HasPrefix(rel, "rc/bin/") || strings.HasSuffix(rel, ".namespace") {
 		return kindRc
 	}
 	return kindOther

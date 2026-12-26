@@ -1,0 +1,61 @@
+name: upstream release
+
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      simulate_release_id:
+        description: "Test only: compare against this release number instead of boot/iso.pin"
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-release
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the latest 9front release with the pin
+        id: release
+        run: |
+          boot/sync --latest >release.txt
+          cat release.txt >>"$GITHUB_OUTPUT"
+      - name: Keep one tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIMULATED: ${{ inputs.simulate_release_id }}
+          PINNED: ${{ inputs.simulate_release_id || steps.release.outputs.pinned }}
+          LATEST: ${{ steps.release.outputs.latest }}
+          NAME: ${{ steps.release.outputs.name }}
+          DATE: ${{ steps.release.outputs.date }}
+          PAGE: ${{ steps.release.outputs.page }}
+        run: |
+          [[ $PINNED =~ ^[0-9]+$ ]] || { echo "not a release number: $PINNED"; exit 1; }
+          if ((LATEST <= PINNED)); then
+            echo "pinned $PINNED, latest $LATEST: nothing to do"
+            exit 0
+          fi
+          title="Upstream 9front release $LATEST is available"
+          {
+            echo "9front release $LATEST \"$NAME\" ($DATE): $PAGE"
+            echo
+            echo "\`boot/iso.pin\` records release $PINNED. Run \`./boot/sync\` on \`rog\`."
+            if [[ -n $SIMULATED ]]; then
+              echo
+              echo "Test run: the pinned release number was simulated."
+            fi
+          } >body.md
+          gh label create upstream-sync --force --color 1d76db --description "Newer 9front release"
+          # The issues list, unlike search, sees an issue the moment it exists.
+          open=$(gh api "repos/$GITHUB_REPOSITORY/issues?labels=upstream-sync&state=open" --jq '.[0].number // empty')
+          if [[ -n $open ]]; then
+            gh issue edit "$open" --title "$title" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md --label upstream-sync
+          fi

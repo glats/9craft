@@ -37,19 +37,19 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 0.5 — Upstream release sync
 
-- Status: named, unexpanded until Delivery 0 is accepted.
+- Status: implemented, awaiting user review; tasks and evidence in `tasks/delivery-05-upstream-sync.md`.
 - Dependencies: Delivery 0 (needs `./boot/check`).
 - Deliverables:
   1. Weekly GitHub Action on `glats/9craft` comparing the latest official 9front release with the `release_id` recorded in `boot/iso.pin`, opening a single issue when a newer one appears (updating an open sync issue instead of filing duplicates).
   2. `boot/sync`, run on `rog`: fetch and verify the new ISO against its published checksum, find the upstream commit whose `/sys/src` matches it and verify that correspondence, merge that commit on a branch, update `boot/iso.pin` and `CREDITS.md`, run `./boot/check --full`, and open a PR for user review. It never auto-merges; a conflict stops the run for a human or agent to resolve.
   3. Merge-only intake: sync PRs reach `main` with a merge commit because a squash or rebase would break the upstream ancestry. Squash and rebase merging stay disabled on the GitHub repository.
 - Urgent single upstream fixes may still be brought in by hand and tested with the same loop.
-- `boot/sync` edits `boot/iso.pin` and the tree behind protected gates, so the sync PR needs the user to move `gate-approved` after review, and `./boot/check` fails loudly until then.
+- `boot/sync` edits `boot/iso.pin` and the tree behind protected gates, so the sync PR needs the user to move `gate-approved` after review, and `./boot/check` fails loudly until then. `boot/sync` itself works in a disposable clone and runs the check there under a local, never pushed gate that differs from the real one in `boot/iso.pin` alone.
 - Acceptance: a simulated older pin in `boot/iso.pin` produces the tracking issue, and `boot/sync` produces a PR that passes `./boot/check --full` before user review.
 
 ### Delivery 1A (Stage 2A) — Shortest Path to a Native Plan 9 Agent (`rog`)
 
-- Status: active; plan and accepted defaults in `tasks/delivery-1a-native-agent.md`, T1 (guest containment) in progress.
+- Status: parked by the user (2026-12-26); T1, T2 and T4 done, T3 (real-model session) and T5 deferred, not done, because the Ollama Cloud monthly quota is exhausted. See `tasks/delivery-1a-native-agent.md`.
 - Dependencies: Delivery 0.
 - Deliverables:
   1. Native Go bootstrap (`boot/getgo` + `ramfs` caches) and `p9lint` running natively inside 9front (without requiring GNU `git` or `.git`).
@@ -79,3 +79,8 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
   3. Off-disk backup and replication plan: automated or reproducible backup of user data, config, and Git repositories off the `gefs` disk (e.g., to `rog` or remote storage over 9P/git/dump), since local `gefs` snapshots do not protect against drive failure.
   4. Daily-driver ergonomics and remote attachment: `drawterm` access from `rog`/`t14`/`macm5` (adding `drawterm` to `.nixos` only when Stage 3 begins), plus on-demand additions (`tile9` hotkeys, `tailscale9` or `rcpu`/TLS access, and `vmx` minimal Linux + Firefox escape hatch only when required for heavy modern web apps).
 - Acceptance: `thinkcentre` boots `9craft` bare-metal from its dedicated `gefs` disk, persists state and snapshots across reboots, completes a verified restore from off-disk backup, and supports a full coding session locally or via `drawterm` from `rog`/`t14`.
+
+### Open notes
+
+- Delivery 2 must decide how `sysupdate` on the installed machine tracks this fork, since `rc/bin/sysupdate` pulls official 9front. Recommended: point it at `glats/9craft`; 9front changes still enter through `rog` (Delivery 0.5).
+- Proposed, not approved: `boot/qemu -vga -home <dir>` to load the user's personal home (`glats/plan9home`) into the disposable or ignored `usr/glenda`, never into this repository and never used by `boot/exec` or `boot/test`.

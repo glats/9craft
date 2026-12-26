@@ -1,0 +1,34 @@
+# Delivery 0.5 — Upstream release sync
+
+Objective: a newer official 9front release is noticed within a week and arrives as a reviewed pull request, never as an unattended merge.
+Branch: `main` (user-authorized commits and pushes). Depends on accepted Delivery 0.
+Check entry point: the checks below; `./boot/check` remains the repository gate.
+
+## Use
+
+```sh
+./boot/sync --latest     # pinned and latest release
+./boot/sync --dry-run    # everything but the push and the pull request
+./boot/sync              # opens sync/9front-N as a pull request
+```
+
+Merge that pull request with a merge commit, after reviewing `boot/iso.pin`, and then move `gate-approved`.
+
+## Specs
+
+- S1: The newest release number is the highest `9front-N.amd64.iso.gz` listed at `https://9front.org/iso/`; its name, date and sha256 come from the release page found through `releases/index.atom`. (`releases/feed.json` is not valid JSON: the titles carry unescaped quotes.)
+- S2: `.github/workflows/upstream-release.yml` runs weekly and on manual dispatch, and keeps one open issue labelled `upstream-sync`, editing it when it exists. The dispatch input `simulate_release_id` replaces the pinned number for tests.
+- S3: `boot/sync` works only in a clone under `${XDG_CACHE_HOME:-$HOME/.cache}/9craft/sync/`. It verifies the published sha256, picks the upstream commit whose `sys/src` equals the image's (no differing blob; checkout-only files must match the `distproto` skip rule; among those, fewest image-only files and commit count equal to the release number), merges it on `sync/9front-N`, commits the new pin and `CREDITS.md`, runs `./boot/check --full` and opens the pull request. A conflict, checksum or source mismatch, or failed check stops it and keeps the clone.
+- S4: `boot/check` refuses an unapproved pin, so the clone gets a local, unpushed `gate-approved` tag equal to the real one plus the new `boot/iso.pin`. Any other protected difference still fails, and the real tag is never touched.
+- S5: Squash and rebase merging are disabled on `glats/9craft`.
+
+## Tasks
+
+- [ ] T1 (S1,S2) — Workflow. Verify: a simulated old pin creates one issue, a second run does not duplicate it, the test issue is closed with a note.
+- [x] T2 (S1,S3,S4) — `boot/sync`. Verify: a disposable clone anchored to the previous release reaches the pull request step with `--dry-run` and a passing `boot/check --full`; a conflict and a source mismatch stop it.
+- [ ] T3 (S5) — Repository merge settings.
+
+## Log
+
+- L1 (2026-12-26, T2): In a disposable clone pinned to release 11554 (tree at upstream `b14ee58b`, count 11544, plus this fork's files), `./boot/sync --dry-run` matched `602faae9a` (9097 identical, 0 differing, 149 image-only, 23 checkout-only), merged it, installed the runtime, passed `boot/check --full` in 237.0s and printed the pull request. With a conflicting local edit it stopped at the merge (exit 1) and refused to reuse the kept clone (exit 2). An altered image blob stopped the commit match. The clone was deleted.
+- L2 (2026-12-26, unverified): the push and `gh pr create` step has not run; the first real release will exercise it. A checksum mismatch path was not forced. GitHub disables scheduled workflows in a public repository after 60 days without activity.

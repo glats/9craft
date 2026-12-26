@@ -92,7 +92,7 @@ Reproduce the essential check with:
 Upstream is merged, never rebased, so local history stays intact.
 
 A merge from `upstream/front` happens only together with a newer official
-release image, in one change:
+release image, in one pull request that `./boot/sync` prepares:
 
 1. download the new ISO and record its URL and checksums in `boot/iso.pin`;
 2. extract it outside the repository and compare its `sys/src` against the

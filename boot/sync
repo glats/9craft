@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Bring a newer official 9front release into this fork as a pull request.
+
+Usage: boot/sync                 verify, merge, check and open the pull request
+       boot/sync --dry-run       the same, without pushing or opening anything
+       boot/sync --latest        only report the pinned and the latest release
+       ... --base branch         the local branch to merge into (default main)
+       ... --keep                keep the work clone after a successful run
+
+Everything happens in a clone under the cache, so this checkout is never
+touched.  The new ISO is checked against the checksum on its release page, the
+upstream commit is found by comparing sys/src with the image, and that commit
+is merged on sync/9front-N before boot/iso.pin and CREDITS.md are updated.
+Nothing is ever merged into the base branch.
+
+boot/check refuses any boot/iso.pin the user has not approved, so the clone
+gets a local, never pushed gate-approved tag that differs from the real one in
+boot/iso.pin alone.  The real tag is not touched.
+
+Exit status: 0 done or already current, 1 stopped (conflict, mismatch or a
+failed check; the work clone is kept), 2 cannot run.
+"""
+import argparse
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+SITE = "https://9front.org"
+# sys/lib/sysconfig/proto/distproto leaves these sys/src names out of an image.
+NOT_IN_IMAGE = re.compile(r"\.(out|orig|([ao]?[0125678vqki]?))$")
+# Commits on either side of the release number that compete for the match.
+WINDOW = 30
+PIN = "boot/iso.pin"
+TAG = "gate-approved"
+
+
+def load_getbin():
+    loader = importlib.machinery.SourceFileLoader("getbin", str(CHECKOUT / "boot/getbin"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("getbin", loader))
+    loader.exec_module(module)
+    return module
+
+
+getbin = load_getbin()
+
+
+def say(message):
+    print(f"boot/sync: {message}", flush=True)
+
+
+def refuse(message):
+    print(f"boot/sync: {message}", file=sys.stderr, flush=True)
+    sys.exit(2)
+
+
+def stop(message):
+    print(f"boot/sync: STOP {message}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def run(*argv, cwd, check=True, capture=True, env=None):
+    done = subprocess.run([str(a) for a in argv], cwd=cwd, text=True,
+                          capture_output=capture, env=env)
+    if check and done.returncode != 0:
+        refuse(f"{' '.join(map(str, argv))}: {(done.stderr or '').strip()}")
+    return done
+
+
+def git(cwd, *args, **kwargs):
+    return run("git", *args, cwd=cwd, **kwargs).stdout.strip()
+
+
+def page(url):
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+def latest_release():
+    """The release number of the newest amd64 image 9front serves."""
+    found = re.findall(r'href="9front-(\d+)\.amd64\.iso\.gz"', page(f"{SITE}/iso/"))
+    if not found:
+        refuse(f"{SITE}/iso/ lists no amd64 image; the page layout may have changed")
+    return max(map(int, found))
+
+
+def release_info(number):
+    """Name, date, page and published checksum of one release."""
+    name = f"9front-{number}.amd64.iso.gz"
+    entries = re.findall(
+        r"<entry>.*?<link href=\"[^\"]*(/releases/(\d{4})/(\d\d)/(\d\d)/\d+/)\"/>"
+        r".*?<title><!\[CDATA\[(.*?)\]\]></title>",
+        page(f"{SITE}/releases/index.atom"), re.S)
+    for path, year, month, day, title in entries[:8]:
+        found = re.search(rf"\b([0-9a-f]{{64}})\s+{re.escape(name)}", page(SITE + path))
+        if found:
+            quoted = re.fullmatch(r'9FRONT "(.*)" RELEASED', title)
+            return {"release": quoted.group(1) if quoted else title,
+                    "date": f"{year}-{month}-{day}", "page": SITE + path,
+                    "sha256_gz": found.group(1), "name": name}
+    refuse(f"no release page publishes a sha256 for {name}")
+
+
+def fetch_image(info):
+    """Download the image into getbin's cache and verify the published checksum."""
+    getbin.CACHE.mkdir(parents=True, exist_ok=True)
+    gz = getbin.CACHE / info["name"]
+    info["url"] = f"http://9front.org/iso/{info['name']}"
+    if not gz.is_file() or getbin.digest(gz) != info["sha256_gz"]:
+        part = gz.with_suffix(".gz.part")
+        say(f"downloading {info['url']}")
+        run("curl", "--fail", "--location", "--retry", "2", "--output", part,
+            info["url"], cwd=getbin.CACHE, capture=False)
+        if getbin.digest(part) != info["sha256_gz"]:
+            stop(f"{part} does not match the sha256 published on {info['page']}")
+        part.replace(gz)
+    say(f"{info['name']} matches the published sha256")
+    iso = gz.with_suffix("")
+    part = iso.with_suffix(".iso.part")
+    with gzip.open(gz, "rb") as src, part.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+    part.replace(iso)
+    info.update(iso=iso, size_gz=gz.stat().st_size, size_iso=iso.stat().st_size,
+                sha256_iso=getbin.digest(iso))
+
+
+def image_sources(iso, scratch):
+    """path -> git blob id for every file under sys/src in the image."""
+    tool = shutil.which("7z") or shutil.which("7zz")
+    if not tool:
+        refuse("install 7-Zip (7z or 7zz)")
+    run(tool, "x", "-y", "-bso0", f"-o{scratch}", iso, "sys/src", cwd=scratch.parent)
+    blobs = {}
+    for path in (scratch / "sys/src").rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            blobs[path.relative_to(scratch).as_posix()] = hashlib.sha1(
+                b"blob %d\0" % len(data) + data).hexdigest()
+    shutil.rmtree(scratch)
+    if not blobs:
+        refuse(f"{iso} has no sys/src")
+    return blobs
+
+
+def compare(repo, commit, image):
+    """How a commit's sys/src differs from the image's."""
+    tree = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", commit, "--", "sys/src").split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            tree[path] = meta.split()[2]
+    differing = [p for p in tree if p in image and tree[p] != image[p]]
+    missing = [p for p in tree if p not in image and not NOT_IN_IMAGE.search(p)]
+    return {"commit": commit, "differing": differing, "missing": missing,
+            "identical": sum(image.get(p) == blob for p, blob in tree.items()),
+            "image_only": sum(p not in tree for p in image),
+            "tree_only": sum(p not in image for p in tree)}
+
+
+def matching_commit(repo, number, image):
+    """The upstream commit whose sys/src the image was built from, or a stop."""
+    total = int(git(repo, "rev-list", "--count", "upstream/front"))
+    commits = git(repo, "rev-list", "--first-parent", f"--skip={max(0, total - number - WINDOW)}",
+                  f"--max-count={2 * WINDOW + 1}", "upstream/front").split()
+    results = [compare(repo, c, image) for c in commits]
+    exact = [r for r in results if not r["differing"] and not r["missing"]]
+    if not exact:
+        nearest = min(results, key=lambda r: len(r["differing"]) + len(r["missing"]))
+        stop(f"no upstream commit near {number} matches the image's sys/src.\n"
+             f"    Nearest is {nearest['commit']}: {len(nearest['differing'])} differing, "
+             f"{len(nearest['missing'])} missing from the image, e.g. "
+             f"{(nearest['differing'] + nearest['missing'])[:5]}")
+    fewest = min(r["image_only"] for r in exact)
+    best = [r for r in exact if r["image_only"] == fewest]
+    named = [r for r in best
+             if int(git(repo, "rev-list", "--count", r["commit"])) == number]
+    trees = {git(repo, "rev-parse", f"{r['commit']}:sys/src") for r in best}
+    if len(named) != 1 or len(trees) != 1:
+        stop(f"the image's sys/src does not single out the commit numbered {number}.\n"
+             f"    Exact candidates: {[r['commit'][:12] for r in best]}")
+    return named[0]
+
+
+def rewrite_pin(path, values):
+    lines = path.read_text().splitlines()
+    left = dict(values)
+    for index, line in enumerate(lines):
+        key = line.split("\t", 1)[0]
+        if key in left:
+            lines[index] = f"{key}\t{left.pop(key)}"
+    if left:
+        refuse(f"{PIN} has no line for: {', '.join(left)}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def rewrite_credits(path, info, match, commit):
+    text = path.read_text()
+
+    def replace(pattern, new):
+        nonlocal text
+        text, count = re.subn(pattern, lambda _: new, text, flags=re.M | re.S)
+        if count != 1:
+            refuse(f"CREDITS.md: expected one match for {pattern!r}, found {count}")
+
+    def row(label, value):
+        replace(rf"^\| {re.escape(label)} \|[^\n]*?\|$", f"| {label} | {value} |")
+
+    number = info["number"]
+    row("Commit anchored in this fork", f"`{match['commit']}`")
+    row("Commit date", commit["commit_date"])
+    row("Commit subject", f"`{commit['commit_subject'].replace('`', chr(39))}`")
+    row("Commit count", f"{number} (`git rev-list --count`)")
+    row("Release", f"{number} \"{info['release']}\" ({info['date']})")
+    row("URL", f"<{info['url']}>")
+    row("Compressed size", f"{info['size_gz'] / 2**20:.1f} MiB")
+    row("SHA256 (compressed, `.iso.gz`)", f"`{info['sha256_gz']}`")
+    row("Uncompressed size",
+        f"{info['size_iso'] / 2**20:.1f} MiB ({info['size_iso']} bytes)")
+    row("SHA256 (uncompressed, `.iso`)", f"`{info['sha256_iso']}`")
+    replace(r"^The release number \d+ is.*?(?=^## )",
+            f"The release number {number} is the upstream commit count, and the anchored\n"
+            "commit is the one at that count.\n\n")
+    replace(r"^## How the anchor was verified against the image\n.*?(?=^## Sync policy)",
+            "## How the anchor was verified against the image\n\n"
+            "`boot/sync` extracted `sys/src` from the image (Joliet names), hashed every\n"
+            "file as a git blob and compared it with the anchored commit:\n\n"
+            "| Result | Count |\n| --- | --- |\n"
+            f"| Byte-identical | {match['identical']} |\n"
+            f"| Content differs | {len(match['differing'])} |\n"
+            f"| Present in ISO only | {match['image_only']} |\n"
+            f"| Present in checkout only | {match['tree_only']} |\n\n"
+            "ISO-only files are untracked release build output. Every checkout-only file\n"
+            "matches the `sys/src` skip rule of `sys/lib/sysconfig/proto/distproto`.\n\n")
+    path.write_text(text)
+
+
+def approve_pin_locally(repo):
+    """Give the clone a gate that accepts this run's boot/iso.pin and nothing else."""
+    index = repo / ".git/sync-gate-index"
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    approved = git(repo, "rev-parse", f"{TAG}^{{commit}}")
+    git(repo, "read-tree", approved, env=env)
+    blob = git(repo, "rev-parse", f"HEAD:{PIN}")
+    git(repo, "update-index", "--cacheinfo", f"100644,{blob},{PIN}", env=env)
+    tree = git(repo, "write-tree", env=env)
+    commit = git(repo, "commit-tree", "--no-gpg-sign", "-p", approved,
+                 "-m", "boot/sync: local gate for the new pin", tree)
+    git(repo, "-c", "tag.gpgsign=false", "tag", "--no-sign", "-f", TAG, commit)
+    index.unlink()
+    return approved
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--latest", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--base", default="main")
+    parser.add_argument("--keep", action="store_true")
+    args = parser.parse_args()
+
+    pin = getbin.pin()
+    pinned, number = int(pin["release_id"]), latest_release()
+    if args.latest:
+        info = release_info(number)
+        print(f"pinned={pinned}\nlatest={number}\nname={info['release']}\n"
+              f"date={info['date']}\npage={info['page']}")
+        return 0
+
+    base_pin = git(CHECKOUT, "show", f"{args.base}:{PIN}")
+    pinned = int(re.search(r"^release_id\s+(\d+)$", base_pin, re.M).group(1))
+    if number <= pinned:
+        say(f"{args.base} pins release {pinned}; the latest is {number}; nothing to do")
+        return 0
+    say(f"release {pinned} -> {number}")
+    info = release_info(number)
+    info["number"] = number
+
+    branch = f"sync/9front-{number}"
+    origin = git(CHECKOUT, "remote", "get-url", "origin")
+    if not args.dry_run:
+        remote = git(CHECKOUT, "ls-remote", origin, f"refs/heads/{args.base}").split()
+        if remote[:1] != [git(CHECKOUT, "rev-parse", args.base)]:
+            refuse(f"{args.base} differs from origin; push or pull it first")
+        if git(CHECKOUT, "ls-remote", origin, f"refs/heads/{branch}"):
+            refuse(f"origin already has {branch}; finish or delete that pull request first")
+
+    work = getbin.CACHE.parent / "sync" / f"9front-{number}"
+    repo = work / "repo"
+    if work.exists():
+        refuse(f"{work} is left from an earlier run; inspect it, then remove it")
+    work.mkdir(parents=True)
+    fetch_image(info)
+    run("git", "clone", "--quiet", "--branch", args.base, CHECKOUT, repo, cwd=work)
+    git(repo, "checkout", "--quiet", "-b", branch)
+    git(repo, "remote", "add", "upstream", pin["upstream_url"])
+    say("fetching upstream")
+    git(repo, "fetch", "--quiet", "upstream", pin["upstream_branch"])
+
+    match = matching_commit(repo, number, image_sources(info["iso"], work / "image"))
+    say(f"sys/src matches {match['commit']}: {match['identical']} identical, "
+        f"{match['image_only']} image-only, {match['tree_only']} checkout-only")
+    date, subject = git(repo, "show", "-s", "--date=format-local:%Y-%m-%dT%H:%M:%SZ",
+                        "--format=%cd%x00%s", match["commit"],
+                        env=dict(os.environ, TZ="UTC")).split("\0")
+    commit = {"commit_date": date, "commit_subject": subject}
+
+    merged = run("git", "merge", "--no-ff", "-m",
+                 f"Merge 9front release {number} ({match['commit'][:12]})",
+                 match["commit"], cwd=repo, check=False)
+    if merged.returncode != 0:
+        stop(f"the merge did not complete; resolve it by hand in {repo}\n"
+             + merged.stdout + merged.stderr)
+
+    rewrite_pin(repo / PIN, {
+        "release": info["release"], "release_id": number, "release_date": info["date"],
+        "url": info["url"], "sha256_gz": info["sha256_gz"], "size_gz": info["size_gz"],
+        "iso": f"amd64/{info['iso'].name}", "sha256_iso": info["sha256_iso"],
+        "size_iso": info["size_iso"], "commit": match["commit"], **commit})
+    rewrite_credits(repo / "CREDITS.md", info, match, commit)
+    git(repo, "commit", "--quiet", "-m", f"boot: pin 9front release {number}",
+        "--", PIN, "CREDITS.md")
+
+    approved = approve_pin_locally(repo)
+    cache = work / "cache"
+    env = dict(os.environ, XDG_CACHE_HOME=str(cache),
+               GOCACHE=run("go", "env", "GOCACHE", cwd=repo).stdout.strip())
+    env.pop("P9CRAFT_RUN_DIR", None)
+    run(repo / "boot/getbin", cwd=repo, capture=False)
+    run("make", "-s", "-C", "boot/u9fs", cwd=repo, capture=False)
+    say("running boot/check --full")
+    check = run(repo / "boot/check", "--full", cwd=repo, check=False, env=env)
+    log = check.stdout + check.stderr
+    (work / "check.log").write_text(log)
+    print(log, end="", flush=True)
+    if check.returncode != 0:
+        stop(f"boot/check --full failed; the work clone is {repo}")
+
+    closes = ""
+    slug = re.search(r"github\.com[:/](.+?)(?:\.git)?$", origin)
+    if not args.dry_run:
+        if not slug:
+            refuse(f"origin is not a GitHub repository: {origin}")
+        issues = run("gh", "api", f"repos/{slug.group(1)}/issues?labels=upstream-sync&state=open",
+                     "--jq", ".[].number", cwd=repo).stdout.split()
+        closes = "".join(f"\nCloses #{n}" for n in issues)
+    body = (
+        f"9front release {number} \"{info['release']}\" ({info['date']}): {info['page']}\n\n"
+        f"- image sha256 `{info['sha256_gz']}` matches the release page\n"
+        f"- merged upstream `{match['commit']}`; sys/src against the image: "
+        f"{match['identical']} identical, 0 differing, {match['image_only']} image-only, "
+        f"{match['tree_only']} checkout-only\n"
+        f"- `./boot/check --full` passed in a clone whose local gate is `{approved[:12]}` "
+        f"plus the new `boot/iso.pin`\n\n"
+        "**Review `boot/iso.pin`, then merge with a merge commit (never squash or "
+        "rebase). `./boot/check` fails until you move `gate-approved`.**\n" + closes)
+    (work / "pr.md").write_text(body)
+    if args.dry_run:
+        say(f"dry run: would push {branch} and open this pull request:\n\n{body}")
+    else:
+        git(repo, "push", "--quiet", "--no-follow-tags", origin, f"refs/heads/{branch}")
+        url = run("gh", "pr", "create", "--repo", slug.group(1), "--base", args.base,
+                  "--head", branch, "--title", f"Sync 9front release {number}",
+                  "--body-file", work / "pr.md", cwd=repo).stdout.strip()
+        say(f"pull request: {url}")
+    if args.keep:
+        say(f"kept {work}")
+    else:
+        shutil.rmtree(work)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(2)
+    except OSError as error:
+        refuse(str(error))

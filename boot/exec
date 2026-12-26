@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Run an rc program in a headless 9front guest and return its status.
+
+Usage: boot/exec [--write] [--tcg] [--timeout seconds] -- '<rc>'
+       boot/exec ... -- -        # read the program from standard input
+
+By default the guest is served a disposable reflink copy of this checkout on
+the same filesystem, without .git; the copy is removed on every exit path.
+--write serves the checkout itself, where u9fs still hides and denies .git.
+
+Exit status: 0 guest success, 1 guest failure, 2 usage, transport, timeout or
+a missing status marker.
+"""
+import argparse
+import fcntl
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+RUNS = Path(os.environ.get("P9CRAFT_RUN_DIR") or CACHE / "9craft/runs")
+LOGS = CACHE / "9craft/logs"
+ACCEL = ["-accel", "kvm", "-cpu", "host,migratable=off"]
+# Guest /tmp is the served usr/glenda/tmp (lib/namespace), so the files the
+# runner needs live in the tree and carry no host path into the guest.
+TMPSUB = Path("usr/glenda/tmp")
+MARKER = re.compile(rb"([0-9a-f]{32})-(ok|fail)")
+
+
+def fail(message):
+    print(f"boot/exec: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def device(path):
+    return os.stat(path).st_dev
+
+
+def reflink_supported(directory):
+    tag = secrets.token_hex(8)
+    source = directory / f".reflink-{tag}-source"
+    target = directory / f".reflink-{tag}-target"
+    source.write_bytes(b"9craft")
+    try:
+        subprocess.run(["cp", "--reflink=always", "--", str(source), str(target)],
+                       check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    finally:
+        source.unlink(missing_ok=True)
+        target.unlink(missing_ok=True)
+    return True
+
+
+def copy_tree(destination):
+    """Clone the checkout without .git, keeping the ignored runtime binaries."""
+    for entry in sorted(CHECKOUT.iterdir()):
+        if entry.name != ".git":
+            subprocess.run(["cp", "-a", "--reflink=always", "--", str(entry),
+                            str(destination)], check=True)
+
+
+def drop(path, tries=100):
+    """Remove a tree a live u9fs may still be letting go of."""
+    for attempt in range(tries):
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.02)
+            continue
+        return True
+    print(f"boot/exec: cannot remove {path}", file=sys.stderr)
+    return False
+
+
+def purge_stale():
+    """Delete run directories whose lock nobody holds; live runs keep theirs."""
+    for lock in RUNS.glob("*.lock"):
+        nonce = lock.stem
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        try:
+            drop(RUNS / f"run-{nonce}")
+            for leftover in (RUNS / f"{nonce}.log", lock):
+                leftover.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+
+def reserved(nonce):
+    """Claim this run's lock; a live run's lock never yields."""
+    lock = RUNS / f"{nonce}.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock.write_text(f"{os.getpid()} {time.time()}\n")
+    return fd
+
+
+def qemu_argv(root, tcg):
+    kernel = root / "amd64/9pc64"
+    ini = root / "boot/plan9.ini"
+    for needed in (kernel, ini, root / "amd64/bin/rc"):
+        if not needed.exists():
+            fail(f"missing {needed}; run boot/getbin")
+    # serve runs from the checkout and exports P9CRAFT_ROOT, so no file the
+    # guest can write is ever executed on the host.  restrict=on drops every
+    # connection except the u9fs guestfwd channel.
+    network = ("user,id=net0,restrict=on,"
+               f"guestfwd=tcp:10.0.2.1:564-cmd:{CHECKOUT}/boot/u9fs/serve")
+    return ["qemu-system-x86_64", *(["-accel", "tcg"] if tcg else ACCEL),
+            "-m", "2G", "-smp", "2", "-display", "none", "-nodefaults",
+            "-monitor", "none", "-chardev", "stdio,id=c0,signal=off",
+            "-serial", "chardev:c0",
+            "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56",
+            "-netdev", network, "-kernel", str(kernel), "-initrd", str(ini),
+            "-append", "console=0 baud=115200 vgasize=text"]
+
+
+def runner(nonce, stem):
+    """Frame the guest status on /dev/cons; the nonce file outlives nothing."""
+    return ("#!/bin/rc\n"
+            f"nonce=`{{cat /tmp/{stem}.nonce}}\n"
+            f"rm -f /tmp/{stem}.nonce\n"
+            "echo $nonce^'-begin' >/dev/cons\n"
+            f"rc /tmp/{stem}.user.rc\n"
+            "if(~ $status '')\n"
+            "\techo $nonce^'-ok' >/dev/cons\n"
+            "if not\n"
+            "\techo $nonce^'-fail' >/dev/cons\n")
+
+
+def gone(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def reap(process):
+    """Quit the guest, then hold SIGTERM and SIGKILL over its whole group."""
+    group = process.pid
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if process.poll() is None:
+        try:
+            process.stdin.write(b"\x01x")
+            process.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError):
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        deadline = time.monotonic() + 5
+        while not gone(group) and time.monotonic() < deadline:
+            try:
+                os.killpg(group, sig)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        if gone(group):
+            break
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    process.stdout.close()
+
+
+def run(root, log, program, timeout, tcg):
+    """Boot the guest, feed the program on its console, report the marker."""
+    nonce = secrets.token_hex(16)
+    stem = "e" + nonce[:8]
+    tmp = root / TMPSUB
+    tmp.mkdir(parents=True, exist_ok=True)
+    files = (tmp / f"{stem}.nonce", tmp / f"{stem}.user.rc", tmp / f"{stem}.rc")
+    files[0].write_text(nonce + "\n")
+    files[1].write_text(program)
+    files[2].write_text(runner(nonce, stem))
+    begin = nonce.encode() + b"-begin"
+    command = f"rc /tmp/{stem}.rc\n".encode()
+    env = dict(os.environ, P9CRAFT_ROOT=str(root), P9CRAFT_LOG=str(log))
+    status = 2
+    try:
+        try:
+            process = subprocess.Popen(qemu_argv(root, tcg), cwd=str(CHECKOUT),
+                                       env=env, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        except OSError as error:
+            fail(f"cannot start qemu-system-x86_64: {error}")
+        deadline = time.monotonic() + timeout
+        boot = b""
+        booted = started = False
+        hold = len(nonce) + 8
+        tail = b""
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    fail(f"timeout after {timeout:g}s; console tail:\n"
+                         + tail.decode(errors="replace"))
+                if not select.select([process.stdout], [], [], 0.2)[0]:
+                    if process.poll() is not None:
+                        fail("QEMU exited before the guest reported a status; "
+                             "console tail:\n" + tail.decode(errors="replace"))
+                    continue
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    if process.poll() is not None:
+                        fail("QEMU exited before the guest reported a status; "
+                             "console tail:\n" + tail.decode(errors="replace"))
+                    continue
+                if not started:
+                    boot = (boot + chunk)[-16384:]
+                    if not booted and b"term% " in boot:
+                        booted = True
+                        process.stdin.write(command)
+                        process.stdin.flush()
+                    at = boot.find(begin)
+                    if at < 0:
+                        continue
+                    started = True
+                    chunk = boot[at + len(begin):]
+                    boot = b""
+                data = tail + chunk
+                verdict = MARKER.search(data)
+                if verdict is not None and verdict.group(1) != nonce.encode():
+                    verdict = None
+                if verdict:
+                    data = data[:verdict.start()]
+                keep = len(data) - hold
+                if keep > 0:
+                    sys.stdout.buffer.write(data[:keep])
+                    sys.stdout.buffer.flush()
+                tail = data[max(keep, 0):]
+                if verdict:
+                    status = 0 if verdict.group(2) == b"ok" else 1
+                    if tail.rstrip(b"\r\n* "):
+                        sys.stdout.buffer.write(tail)
+                        sys.stdout.buffer.flush()
+                    break
+        finally:
+            reap(process)
+    finally:
+        for path in files:
+            path.unlink(missing_ok=True)
+    return status
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        usage="%(prog)s [--write] [--tcg] [--timeout seconds] -- '<rc>'",
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--write", action="store_true",
+                        help="serve the checkout instead of a disposable copy")
+    parser.add_argument("--tcg", action="store_true", help="run without KVM")
+    parser.add_argument("--timeout", type=float, default=300,
+                        help="seconds for the whole run (default 300)")
+    parser.add_argument("script", nargs="?",
+                        help="rc program; '-' reads standard input")
+    args = parser.parse_args()
+    if args.script is None:
+        parser.error("missing rc program; pass it after --")
+    program = sys.stdin.read() if args.script == "-" else args.script
+    if not program.strip():
+        parser.error("empty rc program")
+    if not program.endswith("\n"):
+        program += "\n"
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+
+    try:
+        RUNS.mkdir(parents=True, exist_ok=True)
+        LOGS.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        fail(f"cannot create {RUNS} or {LOGS}: {error}")
+    nonce = secrets.token_hex(16)
+    if args.write:
+        return run(CHECKOUT, LOGS / f"{nonce}.log", program, args.timeout,
+                   args.tcg)
+    purge_stale()
+    if device(CHECKOUT) != device(RUNS):
+        fail(f"run directory {RUNS} is not on the checkout's filesystem")
+    if not reflink_supported(RUNS):
+        fail(f"{RUNS} does not support reflink copies")
+    run_dir = RUNS / f"run-{nonce}"
+    try:
+        run_dir.mkdir()
+        lock = reserved(nonce)
+    except OSError as error:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        fail(f"cannot create {run_dir}: {error}")
+    try:
+        copy_tree(run_dir)
+        subprocess.run([str(CHECKOUT / "boot/mkdirs"), str(run_dir)],
+                       check=True)
+        return run(run_dir, RUNS / f"{nonce}.log", program, args.timeout,
+                   args.tcg)
+    finally:
+        drop(run_dir)
+        (RUNS / f"{nonce}.log").unlink(missing_ok=True)
+        (RUNS / f"{nonce}.lock").unlink(missing_ok=True)
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    def stop(signum, frame):
+        raise SystemExit(2)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(2)

@@ -119,8 +119,9 @@ MIT notice and Plan 9 Foundation copyright. `paolomarrone/generated9`
 the 32 KiB `u9fs` message size and the guest runtime layout.
 
 `boot/u9fs` vendors `sys/src/cmd/unix/u9fs` from that same revision with the
-`generated9` adaptations and a `.git` deny guard; `boot/u9fs/UPSTREAM.md`
-records the exact changes. The original Lucent permission notice is
+`generated9` adaptations plus a `.git` deny guard and a read-only guard for the
+host-executed `boot/` and `tools/` trees; `boot/u9fs/UPSTREAM.md` records the
+exact changes. The original Lucent permission notice is
 `boot/u9fs/LICENSE`:
 
 ```text

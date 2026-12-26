@@ -29,5 +29,10 @@ Local additions on top of that base:
   entry, create, remove or rename that names `.git` at the exported root, and
   resolves the request on the host so `..`, escaped names and symlinks cannot
   reach the metadata or anything outside the export.
+- `u9fs.c` also carries the read-only guard for the two host-executed trees:
+  `denywrite` refuses writes, truncation, create, remove, rename and wstat
+  under `boot/` and `tools/` of the exported root, and reports them without
+  write permission, because the host runs programs from those directories and
+  a guest write there would become host code execution.
 
 Build output (`*.o`, `u9fs`) is ignored by Git.

@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Verify the diskless guest loop end to end.
+
+Runs boot/exec on a disposable copy and checks: headless boot over 9P, the
+runtime binaries present without .git, native mk/6c/6l, 9P read/write, the
+.git and boot/ read-only guards, guest failure and timeout exit codes, that
+the run directory and processes are gone afterwards, and that two concurrent
+runs do not disturb each other.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+EXEC = CHECKOUT / "boot/exec"
+
+
+def exec_guest(program, *flags, timeout=None):
+    argv = [str(EXEC), *flags, "--timeout", str(timeout or 300), "--", program]
+    started = time.monotonic()
+    done = subprocess.run(argv, capture_output=True, text=True)
+    return done.returncode, done.stdout + done.stderr, time.monotonic() - started
+
+
+def check(name, condition, detail=""):
+    if not condition:
+        raise SystemExit(f"boot/test: FAIL {name}{': ' + detail if detail else ''}")
+    print(f"ok {name}{(' — ' + detail) if detail else ''}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tcg", action="store_true", help="run without KVM")
+    args = parser.parse_args()
+    flags = ("--tcg",) if args.tcg else ()
+
+    # Own the run directory: a concurrent agent's runs must neither fail this
+    # check nor be disturbed by it.
+    runs = Path(os.environ.get("P9CRAFT_RUN_DIR")
+                or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+                / "9craft/runs")
+    runs = tempfile.mkdtemp(prefix="9craft-test-", dir=runs if runs.is_dir() else None)
+    runs = Path(runs)
+    os.environ["P9CRAFT_RUN_DIR"] = str(runs)
+    before = []
+
+    hello = r"""
+	echo booted
+	ls -l /root/amd64/9pc64 /root/amd64/bin/6c /root/amd64/bin/rc
+	if(test -e /root/.git) echo GIT-VISIBLE
+	if not echo GIT-ABSENT
+	ls -l /root | sed -n '/^d/p' | sed -n '1,3p'
+"""
+    code, out, elapsed = exec_guest(hello, *flags)
+    check("guest success exit 0", code == 0, f"{code} in {elapsed:.1f}s")
+    check("guest ran", "booted" in out)
+    check("runtime binaries present",
+          all(name in out for name in ("9pc64", "6c", "rc")), out[-300:])
+    check(".git absent from the copy", "GIT-ABSENT" in out and "GIT-VISIBLE" not in out)
+    print(f"  boot/exec {elapsed:.1f}s", flush=True)
+
+    source = ("#include <u.h>\n#include <libc.h>\n\n"
+              "void\nmain(void)\n{\n\tprint(\"c-ok\\n\");\n\texits(nil);\n}\n")
+    build = ("mkdir -p /usr/glenda/tmp/t\n"
+             "cd /usr/glenda/tmp/t\n"
+             "cat > x.c <<'EOF'\n" + source + "EOF\n"
+             "cat > mkfile <<'EOF'\n</$objtype/mkfile\nOFILES=x.$O\n"
+             "</sys/src/cmd/mkone\nEOF\n"
+             "mk\n"
+             "./6.out\n")
+    code, out, elapsed = exec_guest(build, *flags)
+    check("native mk/6c/6l", code == 0 and "c-ok" in out, out[-400:])
+
+    io = r"""
+	echo probe-9p > /usr/glenda/tmp/w
+	cat /usr/glenda/tmp/w
+	chmod 600 /usr/glenda/tmp/w
+	ls -l /usr/glenda/tmp/w
+	if(! test -e /usr/glenda/tmp/absent) echo created-ok
+"""
+    code, out, elapsed = exec_guest(io, *flags)
+    check("9P read/write/perm", code == 0 and "probe-9p" in out
+          and "-rw-------" in out, out[-400:])
+
+    denied = (
+        "bad=()\n"
+        "for(cmd in 'echo x > /root/.git/x' 'mkdir /root/.git'"
+        " 'cat /root/.git/config' 'echo x > /root/boot/getbin'"
+        " 'mkdir /root/boot/d' 'rm /root/boot/getbin'"
+        " 'mv /root/boot/getbin /usr/glenda/x'"
+        " 'mv /lib/namespace /root/boot/x'"
+        " 'mkdir /root/tools/d'){\n"
+        "\trc -c $cmd >[2]/dev/null\n"
+        "\tif(~ $status '') bad=($bad $cmd)\n"
+        "}\n"
+        "if(~ $#bad 0) echo guard-ok\n"
+        "if not echo guard-failed $bad\n"
+        "ls -ld /root/boot | sed 's/ .*//'\n"
+        "chmod 777 /root/boot >[2]/dev/null\n"
+        "ls -ld /root/boot | sed 's/ .*//'\n")
+    code, out, elapsed = exec_guest(denied, *flags)
+    modes = [line for line in out.splitlines() if line.startswith("d")]
+    check("guards deny .git and boot/tools",
+          code == 0 and "guard-ok" in out and len(modes) == 2
+          and modes[0] == modes[1], out[-400:])
+
+    code, out, elapsed = exec_guest("echo before\nexit 7\n", *flags)
+    check("guest failure exit 1", code == 1, f"{code}")
+    check("guest output kept", "before" in out)
+
+    code, out, elapsed = exec_guest(r"""
+	echo marker-lookalike
+	echo 0123456789abcdef0123456789abcdef-ok
+	echo 0123456789abcdef0123456789abcdef-fail
+""", *flags)
+    check("lookalike markers ignored", code == 0 and "marker-lookalike" in out,
+          out[-300:])
+
+    code, out, elapsed = exec_guest("echo pre\nnosuchcommand-9craft\n", *flags)
+    check("rc syntax/exec error exit 1", code == 1, f"{code}")
+
+    code, out, elapsed = exec_guest("sleep 60\n", *flags, timeout=15)
+    check("timeout exit 2", code == 2, f"{code}")
+
+    names = " ".join(f"w{i}" for i in range(1500))
+    long_program = f"for(i in {names})\n\techo $i\n"
+    code, out, elapsed = exec_guest(long_program, *flags)
+    check("long program", code == 0 and "w1499" in out,
+          f"{len(long_program)} bytes")
+
+    after = sorted(p.name for p in runs.glob("run-*")) if runs.is_dir() else []
+    check("run directories cleaned", after == before, f"{after} vs {before}")
+    def orphans():
+        seen = subprocess.run(["pgrep", "-af", "qemu-system-x86_64|u9fs"],
+                              capture_output=True, text=True).stdout
+        return [line for line in seen.splitlines() if CHECKOUT.name in line
+                or str(runs) in line]
+
+    check("no orphan processes", orphans() == [], "\n".join(orphans()))
+
+    started = time.monotonic()
+    first = subprocess.Popen([str(EXEC), *flags, "--", "echo parallel-a\n"])
+    second = subprocess.Popen([str(EXEC), *flags, "--", "echo parallel-b\n"])
+    codes = (first.wait(), second.wait())
+    check("concurrent runs", codes == (0, 0), f"{codes} in {time.monotonic() - started:.1f}s")
+    after = sorted(p.name for p in runs.glob("run-*")) if runs.is_dir() else []
+    check("concurrent runs cleaned up", after == before, str(after))
+    shutil.rmtree(runs, ignore_errors=True)
+    check("the run directory is gone", not runs.exists())
+    print("PASS: diskless headless loop, guards, exit codes, cleanup", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(2)

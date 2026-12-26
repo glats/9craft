@@ -113,6 +113,8 @@ int	useropen(Fid*, int, char**);
 int	usercreate(Fid*, char*, int, long, char**);
 int	userremove(Fid*, char**);
 int	denywalk(char*);
+int	denywrite(char*);
+void	stat2dir(char*, struct stat*, Dir*);
 int	userperm(User*, char*, int, int);
 int	useringroup(User*, User*);
 
@@ -203,11 +205,35 @@ rootpath(char *path)
 }
 
 /*
- * The exported tree carries its Git metadata, which no 9P client may see
- * or change.  Names are matched on the host spelling, and the host
- * resolution decides, so ".." walks, escaped names and symlinks cannot
- * reach the metadata or anything outside the export.
+ * Resolve a guest path to the host path it names inside the export, using
+ * the parent for a file that does not exist yet.  Fails outside the export.
  */
+static int
+exported(char *path, char **inside)
+{
+	char rpath[PATH_MAX], res[PATH_MAX], *p;
+	int n;
+
+	if(rootreal[0] == '\0')
+		return -1;
+	snprint(rpath, sizeof rpath, "%s%s", root, path);
+	if(realpath(rpath, res) == nil){
+		if((p = strrchr(rpath, '/')) == nil || p == rpath)
+			return -1;
+		*p = '\0';
+		if(realpath(rpath, res) == nil)
+			return -1;
+	}
+	n = strlen(rootreal);
+	if(n == 1)
+		*inside = estrdup(res);
+	else if(strncmp(res, rootreal, n) == 0 && (res[n] == '/' || res[n] == '\0'))
+		*inside = estrdup(res + n);
+	else
+		return -1;
+	return 0;
+}
+
 static int
 gitname(char *p)
 {
@@ -219,30 +245,41 @@ gitname(char *p)
 	return 0;
 }
 
+/*
+ * The exported tree carries its Git metadata, which no 9P client may see
+ * or change, and the boot and tools trees hold host-executed programs, so
+ * the guest may not write them.  Both tests run on the host resolution and
+ * therefore survive ".." walks, escaped names and symlinks.
+ */
 int
 denywalk(char *path)
 {
-	char rpath[PATH_MAX], res[PATH_MAX], *p;
-	int n;
+	char *inside;
+	int r;
+
+	if(rootreal[0] == '\0' || gitname(path))
+		return 1;
+	if(exported(path, &inside) < 0)
+		return 1;
+	r = gitname(inside);
+	free(inside);
+	return r;
+}
+
+int
+denywrite(char *path)
+{
+	char *inside;
+	int r;
 
 	if(rootreal[0] == '\0')
 		return 1;
-	if(gitname(path))
+	if(exported(path, &inside) < 0)
 		return 1;
-	snprint(rpath, sizeof rpath, "%s%s", root, path);
-	if(realpath(rpath, res) == nil){
-		if((p = strrchr(rpath, '/')) == nil || p == rpath)
-			return 1;
-		*p = '\0';
-		if(realpath(rpath, res) == nil)
-			return 1;
-	}
-	n = strlen(rootreal);
-	if(n == 1)
-		return gitname(res);
-	if(strncmp(res, rootreal, n) != 0 || (res[n] != '/' && res[n] != '\0'))
-		return 1;
-	return gitname(res + n);
+	r = strcmp(inside, "/boot") == 0 || strncmp(inside, "/boot/", 6) == 0
+		|| strcmp(inside, "/tools") == 0 || strncmp(inside, "/tools/", 7) == 0;
+	free(inside);
+	return r;
 }
 
 void
@@ -770,6 +807,8 @@ stat2dir(char *path, struct stat *st, Dir *d)
 	memset(d, 0, sizeof(*d));
 	d->qid = stat2qid(st);
 	d->mode = plan9mode(st);
+	if(denywrite(path))
+		d->mode &= ~0666;
 	d->atime = st->st_atime;
 	d->mtime = st->st_mtime;
 	d->length = st->st_size;
@@ -849,24 +888,23 @@ rread(Fcall *rx, Fcall *tx)
 				fid->dirent = nil;
 				continue;
 			}
-			path = estrpath(fid->path, fid->dirent->d_name, 0);
-			ngit = gitname(path);
-			free(path);
-			if(ngit){
-				fid->dirent = nil;
-				continue;
-			}
-			rpath = rootpath(fid->path);
-			path = estrpath(rpath, fid->dirent->d_name, 0);
+			path = estrpath(fid->path, fid->dirent->d_name, 1);
+			ngit = denywalk(path);
 			memset(&st, 0, sizeof st);
-			if(stat(path, &st) < 0){
-				fprint(2, "dirread: stat(%s) failed: %s\n", path, strerror(errno));
+			if(!ngit){
+				rpath = rootpath(path);
+				if(stat(rpath, &st) < 0){
+					fprint(2, "dirread: stat(%s) failed: %s\n", rpath, strerror(errno));
+					ngit = 1;
+				}
+			}
+			if(ngit){
 				fid->dirent = nil;
 				free(path);
 				continue;
 			}
+			stat2dir(path, &st, &d);
 			free(path);
-			stat2dir(fid->dirent->d_name, &st, &d);
 			if((n=(old9p ? convD2Mold : convD2M)(&d, p, ep-p)) <= BIT16SZ)
 				break;
 			p += n;
@@ -939,7 +977,7 @@ rclunk(Fcall *rx, Fcall *tx)
 			}
 		}
 	}
-	else if(fid->omode != -1 && fid->omode&ORCLOSE){
+	else if(fid->omode != -1 && fid->omode&ORCLOSE && !denywrite(fid->path)){
 		rpath = rootpath(fid->path);
 		remove(rpath);
 	}
@@ -1060,6 +1098,11 @@ rwstat(Fcall *rx, Fcall *tx)
 		return;
 	}
 
+	if(denywrite(fid->path)){
+		seterror(tx, Eperm);
+		return;
+	}
+
 	/*
 	 * try things in increasing order of harm to the file.
 	 * mtime should come after truncate so that if you
@@ -1107,7 +1150,7 @@ rwstat(Fcall *rx, Fcall *tx)
 			return;
 		}
 		new = estrpath(dir, d.name, 1);
-		if(denywalk(new)){
+		if(denywalk(new) || denywrite(new)){
 			seterror(tx, Eperm);
 			free(new);
 			free(dir);
@@ -1636,10 +1679,17 @@ useropen(Fid *fid, int omode, char **ep)
 	int a, o;
 	char *rpath;
 
+	/* boot and tools are host-executed, so the guest never writes them */
+	if((omode&3) != OREAD && denywrite(fid->path)){
+		*ep = Eperm;
+		return -1;
+	}
+
 	/*
 	 * Check this anyway, to try to head off problems later.
 	 */
-	if((omode&ORCLOSE) && userperm(fid->u, fid->path, Tdotdot, W_OK) < 0){
+	if((omode&ORCLOSE) && (userperm(fid->u, fid->path, Tdotdot, W_OK) < 0
+	|| denywrite(fid->path))){
 		*ep = Eperm;
 		return -1;
 	}
@@ -1710,7 +1760,7 @@ usercreate(Fid *fid, char *elem, int omode, long perm, char **ep)
 		return -1;
 	}
 	npath = estrpath(fid->path, elem, 1);
-	if(denywalk(npath)){
+	if(denywalk(npath) || denywrite(npath)){
 		*ep = Eperm;
 		free(npath);
 		return -1;
@@ -1832,7 +1882,7 @@ userremove(Fid *fid, char **ep)
 {
 	char *rpath;
 
-	if(denywalk(fid->path)){
+	if(denywalk(fid->path) || denywrite(fid->path)){
 		*ep = Eperm;
 		return -1;
 	}

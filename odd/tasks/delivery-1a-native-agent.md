@@ -5,6 +5,16 @@ Branch: not selected. Depends on accepted Delivery 0.
 Check entry point: the checks below for the guest session; `./boot/check` remains the host repository gate.
 Delivery strategy: implementation of T1 and T4 is authorized (2026-12-26), as are commits and pushes of verified units to `main`. VM execution with third-party agent code (T2), a real credential or provider call (T3), and moving `gate-approved` over protected harness edits are not authorized by this plan. Keep external agent packages and the provider credential outside the OS checkout.
 
+## Run an interactive session
+
+From the checkout on `rog`:
+
+```sh
+./boot/agent
+```
+
+A QEMU window opens on `rio` running `claudetalk` against Ollama Cloud `deepseek-v4.1-flash` on a synthetic `sum.c`; `--project DIR` (outside the checkout) uses a copy of your own directory instead. End a message with `^D`. `/quit` leaves the agent and `/usr/glenda/check` shows the diff, rebuilds, runs and lints. `Ctrl-a x` in the launching terminal ends the guest; nothing is copied back. Limits are 20 requests, 4096 output tokens per request and 30 minutes (`--max-requests`, `--max-tokens` and `--max-seconds` override them). Why the provider refused a request is printed in that terminal.
+
 ## Specs
 
 - S1: The first session runs its UI, conversation and tool loop **in 9front**; only inference transport and the key live on `rog`. Reuse `claudetalk` in a plain `rio` window and the existing local 9P session filesystem (`/mnt/claude`), without building a new `/n/llm` server or an Acme frontend. Use one tool-capable Chat Completions model over a fixed endpoint. Stop after the agent reads a source file, makes one requested edit, and runs native `mk`; the operator checks the diff and runs the resulting binary and `p9lint` independently. A chat-only reply, canned response, or host agent driving the VM does not count.
@@ -50,7 +60,7 @@ Source inspection and public metadata were checked on 2026-12-26. “Upstream re
 
 ## User decisions
 
-The user accepted the recommended defaults below on 2026-12-26 (L3). Still open: the provider, model and spend cap, needed only for T3.
+The user accepted the recommended defaults below on 2026-12-26 (L3) and chose Ollama Cloud `deepseek-v4.1-flash` for T3 (L12). No monetary spend cap is enforced; the relay bounds requests, output tokens and time.
 
 | Decision | Options | Accepted default |
 | --- | --- | --- |
@@ -72,3 +82,5 @@ The user accepted the recommended defaults below on 2026-12-26 (L3). Still open:
 - L9 (2026-12-26, T2 limits and T3 notes): the stub is not a provider, so real tool-call compatibility, usage accounting and long sessions are unproven. `claude9`'s approvals are upstream's mistake guard, not the boundary. `claudetalk` tries to fetch price tables from `platform.claude.com` and GitHub at startup (blocked; `CLAUDEPRICEFETCH=0` silences it). It asks for 16384 output tokens and the relay clamps to 8192. The non-plain `mk` target also needed approval, and unattended it was refused.
 - L10 (2026-12-26, T4 execution): `./boot/test-p9lint` fetches `go1.27.5.plan9-amd64.tar.gz` into `~/.cache/9craft/src/go`, checks 69,202,244 bytes and the pinned SHA-256, and stages it into the disposable root only, with `boot/relay` in its new no-relay mode (root 9P forward alone). `go version` reported `go1.27.5 plan9/amd64` and `go env GOHOSTOS GOHOSTARCH` `plan9 amd64`. Native Go built `p9lint` offline; `ok.rc` returned empty status with no finding, `fail.rc` returned status 1 with four `rc-printf` findings and the `echo`/`awk` advice. One run on `rog`, KVM, 2 CPUs, 2 GiB: cold build 26.13 s, warm 2.69 s; toolchain 240,164,052 file bytes (242,951 KiB by guest `du`); guest user memory 4 MiB idle and 286 MiB peak of 1182 MiB, sampled each second; `ramfs` contents peak 60,611 KiB; `GOCACHE` 29,198 KiB after both builds; binary 2,746 KiB. No host cross-build and no source bootstrap was run.
 - L11 (2026-12-26, T4 friction): native Go cannot build a module on the root 9P tree: it sets exclusive use on `go.mod`, which `u9fs` rejects (`exclusive use not supported`). The sources were copied to `ramfs` and built there. Separately, `stat2dir` in the protected `boot/u9fs/u9fs.c` clears `0666` for `/boot` and `/tools`, so they stat without read bits and `cp` makes mode-0 copies; the test restores them with `chmod`. Both matter to T5; changing `u9fs` needs the user's review and tag move.
+- L12 (2026-12-26, user, verbatim): "dale con ollama cloud, la clave esta en sops" — authorizes T3 with Ollama Cloud `deepseek-v4.1-flash` and the Ollama key from sops. The same day the public catalogue listed that id with the `tools` capability, and the [OpenAI compatibility page](https://docs.ollama.com/api/openai-compatibility) gives `https://ollama.com/v1` with a Bearer key.
+- L13 (2026-12-26, T3 attempt, blocked): `boot/agent` booted the contained guest, `claudetalk` ran in `rio`, and the relay reached Ollama Cloud over verified TLS. Three requests, all HTTP 429, zero tokens and no tool call: the account has reached its **monthly usage limit** (usage credits, a plan upgrade or the monthly reset lifts it). T3 and T5 stay open. The key was read by the relay from an inherited descriptor of the sops-nix secret file and never entered the guest. `boot/relay` now prints the upstream's `error` message, key redacted and bounded, on the host terminal for 401/402/403/429. Against a loopback stub with a fake key file, the launcher's check captured an unchanged `sum.c`, native `mk`, output `55` and a `p9lint` run with no findings. Real tool-call compatibility, usage accounting and the graphical `--display` path remain unproven.

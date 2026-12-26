@@ -59,6 +59,7 @@ exec rc -i
 MAX_REQUEST = 4 << 20
 MAX_RESPONSE = 8 << 20
 TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
+ACCOUNT_STATUSES = (401, 402, 403, 429)
 
 
 def connect():
@@ -142,7 +143,7 @@ class Relay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Nothing the guest or the upstream sends is ever logged."""
+    """No guest data and no upstream body is logged, only why an account was refused."""
 
     protocol_version = "HTTP/1.1"
     timeout = 60
@@ -216,12 +217,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             kind = (answer.getheader("Content-Type") or "").split(";")[0].strip()
             if answer.status != 200:
                 status = answer.status if answer.status >= 400 else 502
+                if answer.status in ACCOUNT_STATUSES:
+                    self.explain(answer)
                 return self.refuse(status, f"upstream status {answer.status}")
             if kind not in ("application/json", "text/event-stream"):
                 return self.refuse(502, "upstream content type not allowed")
             self.stream(answer, kind)
         finally:
             upstream.close()
+
+    def explain(self, answer):
+        """Tell the host, not the guest, why the upstream refused the account."""
+        try:
+            error = json.loads(answer.read(4096))["error"]
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            return
+        if isinstance(error, dict):
+            error = error.get("message")
+        if not isinstance(error, str):
+            return
+        if self.server.key:
+            error = error.replace(self.server.key, "[redacted]")
+        text = "".join(c if c.isprintable() else " " for c in error)[:200]
+        self.note(answer.status, f"upstream says: {text}")
 
     def stream(self, answer, kind):
         self.send_response_only(200)

@@ -121,16 +121,15 @@ over a plain-text database. A file ignored by both `.gitignore` and Git's
 index is still invisible: `/usr/glenda/` is seeded guest state, so anything you
 leave there is unchecked, and a script you mean to keep belongs in `rc/bin`.
 
-It first checks the tag **`gate-approved`**, which only the user creates or
-moves unless the user's standing authorization (2026-12-26) permits an agent
-to move it after reviewing the full diff of protected paths, confirming every
-change is intended and verified, never to make a failing check pass by
-weakening it, and telling the user what changed: it records which version of
-the checks were reviewed. A missing tag
-refuses to run (exit 2), and any diff from the tagged version of the protected
-paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,mkdirs,u9fs}`,
-`tools/p9lint/**`, `.gitignore` — fails (exit 1). Never create, move or delete
-it, and never edit a protected path to make a check pass; ask the user instead.
+The **`gate-approved`** tag records the user-reviewed version of the checks.
+By the user's standing authorization (2026-12-26), an agent may re-sign and
+move it only after reading the full diff of the protected paths and confirming
+every change is intended and verified; never use it to get a weakened or
+failing check through, and report what was approved. Never delete the tag or
+disable signing. A missing tag refuses to run (exit 2), and any diff from the
+tagged version of the protected paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,mkdirs,u9fs}`,
+`tools/p9lint/**`, `.gitignore` — fails (exit 1). Never edit a protected path
+to make a check pass; ask the user instead.
 
 Kernel rebuilds are hash-cached on non-doc `sys/src/9` sources, so a note there
 costs nothing; `--full` forces one. `./boot/test` always runs; keep it.

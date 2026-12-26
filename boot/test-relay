@@ -399,6 +399,30 @@ def relay_limits():
         importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     upstream = Upstream("http://127.0.0.1:9/")
+    redactor = module.Redactor(b"sekrit")
+    stream = [redactor.feed(part) for part in (b"a: sek", b"rit; data\n\n", b"se")]
+    check("a key split across chunks is redacted and nothing else is held back",
+          stream == [b"a: ", b"[redacted]; data\n\n", b""]
+          and redactor.feed(b"", final=True) == b"se", str(stream))
+    with tempfile.TemporaryDirectory() as scratch:
+        outside = Path(scratch)
+        (outside / "plain").mkdir()
+        (outside / "dotted/.ssh").mkdir(parents=True)
+        (outside / "linked").mkdir()
+        (outside / "linked/key").symlink_to("/etc/passwd")
+        accepted = []
+        for spec in (f"{CHECKOUT}/usr/glenda=x", f"{CHECKOUT}=x", f"{Path.home()}=x",
+                     "/=x", f"{outside}/dotted=x", f"{outside}/linked=x",
+                     f"{outside}/plain=../x", f"{outside}/plain=/x",
+                     f"{outside}/plain@{'0' * 40}=x"):
+            try:
+                module.staged(spec)
+                accepted.append(spec)
+            except SystemExit:
+                pass
+        check("--stage refuses the checkout, home, dot names, links, escapes and "
+              "unverified commits", not accepted and module.staged(f"{outside}/plain=x"),
+              str(accepted))
 
     def ask(url, payload, budget=5):
         with tempfile.TemporaryDirectory() as private:

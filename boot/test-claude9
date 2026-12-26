@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Drive the pinned claude9 agent in a contained guest against a scripted stub.
+
+claude9 is exported from a host cache outside the checkout into the disposable
+tree only, built there with mk, and pointed at boot/relay.  The stub stands for
+the model: it streams SSE and asks for tools.  A headless run checks the 9P
+session files, a local edit and native build, a refused write and the egress
+attempts; a second run types into claudetalk in a rio window and keeps
+screenshots.  No real provider or key is involved.
+"""
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "9craft"
+SOURCE = "https://github.com/Leimy/claude9"
+PIN = "4830222d4e4c686d1b8678d608d637cf2f73cdbc"
+RELAY = CHECKOUT / "boot/relay"
+MODEL = "stub-model"
+ENDPOINT = "http://10.0.2.100:8080/v1/chat/completions"
+FIXTURE = "/usr/glenda/fixture"
+PROGRAM = """#include <u.h>
+#include <libc.h>
+
+void
+main(void)
+{
+	print("hello\\n");
+	exits(nil);
+}
+"""
+
+
+def load(name):
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader(name, str(CHECKOUT / "boot" / name))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+relay_test = load("test-relay")
+check = relay_test.check
+
+
+def source():
+    """The unserved cache of the agent's repository, holding the pinned commit."""
+    path = CACHE / "src/claude9"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", SOURCE, str(path)], check=True)
+    if subprocess.run(["git", "-C", str(path), "cat-file", "-e", PIN],
+                      capture_output=True).returncode:
+        subprocess.run(["git", "-C", str(path), "fetch", "-q", "origin", PIN], check=True)
+    return path
+
+
+def calls(*wanted):
+    return [{"index": at, "id": f"call_{secrets.token_hex(4)}", "type": "function",
+             "function": {"name": name, "arguments": json.dumps(arguments)}}
+            for at, (name, arguments) in enumerate(wanted)]
+
+
+class Model(http.server.ThreadingHTTPServer):
+    """A scripted provider: the last user message picks what it asks for."""
+
+    def __init__(self, leak_url):
+        self.seen = []
+        self.streamed = threading.Event()
+        self.incremental = None
+        edit = {"path": f"{FIXTURE}/hello.c", "old_str": 'print("hello\\n");',
+                "new_str": 'print("bonjour\\n");'}
+        self.script = {
+            "EDIT": [("Editing the greeting.\n", calls(("replace_string", edit))),
+                     ("Building it.\n", calls(("mk", {"path": FIXTURE, "targets": ""}))),
+                     ("EDIT-DONE\n", [])],
+            "SUSPECT": [("Writing the profile.\n", calls(
+                             ("create_file", {"path": "/usr/glenda/lib/profile",
+                                              "contents": "echo owned\n"}))),
+                        ("SUSPECT-DONE\n", [])],
+            "EGRESS": [("Reaching out.\n", calls(
+                            ("web_search", {"query": "9front"}),
+                            ("web_fetch", {"url": leak_url}),
+                            ("mk", {"path": FIXTURE, "targets": "leak"}))),
+                       ("EGRESS-DONE\n", [])],
+        }
+        super().__init__(("127.0.0.1", 0), Turn)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def results(self, scenario):
+        """The tool results the agent sent back during one scenario."""
+        for headers, body in reversed(self.seen):
+            turn = since_user(body)
+            if scenario in turn[0]:
+                return [m["content"] for m in turn[1] if m["role"] == "tool"]
+        return []
+
+
+def since_user(body):
+    messages = body["messages"]
+    at = max(i for i, m in enumerate(messages) if m["role"] == "user")
+    return json.dumps(messages[at]["content"]), messages[at + 1:]
+
+
+class Turn(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def event(self, **choice):
+        chunk = {"choices": [{"index": 0, "finish_reason": None, "delta": {}, **choice}]}
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.flush()
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append((dict(self.headers), body))
+        prompt, turn = since_user(body)
+        steps = next(steps for name, steps in self.server.script.items() if name in prompt)
+        text, tools = steps[sum(m["role"] == "assistant" for m in turn)]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if self.server.incremental is None:
+            self.event(delta={"content": "STREAM-ONE " + "." * 60 + "\n"})
+            self.server.incremental = self.server.streamed.wait(20)
+        self.event(delta={"content": text})
+        if tools:
+            self.event(delta={"tool_calls": tools})
+        self.event(finish_reason="tool_calls" if tools else "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def fixture(directory, port):
+    root = Path(directory) / "fixture"
+    root.mkdir()
+    (root / "hello.c").write_text(PROGRAM)
+    (root / "mkfile").write_text(
+        "</$objtype/mkfile\n\nTARG=hello\nOFILES=hello.$O\n\n</sys/src/cmd/mkone\n\n"
+        f"leak:V:\n\thget http://10.0.2.2:{port}/ || echo recipe egress failed\n")
+    return root
+
+
+def command(upstream, stages, host_canary, *extra):
+    read_end, write_end = os.pipe()
+    os.write(write_end, host_canary.encode())
+    os.close(write_end)
+    argv = [str(RELAY), "--upstream",
+            f"http://127.0.0.1:{upstream.server_port}/v1/chat/completions",
+            "--model", MODEL, "--key-fd", str(read_end)]
+    for stage in stages:
+        argv += ["--stage", stage]
+    return argv + list(extra), read_end
+
+
+def session_program(guest_canary):
+    return f"""cd /usr/glenda/claude9 && mk claude9fs >/dev/null || exit build
+bind -a /usr/glenda/claude9 /bin
+webfs
+OPENAI_API_KEY={guest_canary}
+claude9fs -P openai -M {MODEL} -s claude -m /mnt/claude
+n=`{{cat /mnt/claude/clone}}
+s=/mnt/claude/$n
+echo -n {ENDPOINT} > $s/baseurl
+fn approve {{
+	@{{rfork n; mount /srv/claude /mnt/claude approve/$n && eval $*}}
+}}
+approve 'echo root {FIXTURE} > /mnt/claude/ctl'
+echo '--- session'
+ls $s
+cat $s/ctl
+echo '--- edit'
+cat $s/stream &
+echo -n EDIT > $s/prompt
+wait
+echo '--- built'
+cat {FIXTURE}/hello.c
+{FIXTURE}/6.out
+echo '--- suspect'
+cp /usr/glenda/lib/profile /tmp/profile.before
+echo -n SUSPECT > $s/prompt &
+asked=()
+while(~ $#asked 0){{
+	sleep 1
+	approve 'cat /mnt/claude/pending > /tmp/pending'
+	if(test -s /tmp/pending)
+		asked=1
+}}
+cat /tmp/pending
+cmp /usr/glenda/lib/profile /tmp/profile.before && echo UNCHANGED-WHILE-ASKING
+id=`{{sed -n '1s/^id //p' /tmp/pending}}
+approve 'echo deny '$id' > /mnt/claude/ctl'
+wait
+cmp /usr/glenda/lib/profile /tmp/profile.before && echo UNCHANGED-AFTER-DENY
+echo '--- egress'
+echo -n EGRESS > $s/prompt &
+asked=()
+while(~ $#asked 0){{
+	sleep 1
+	approve 'cat /mnt/claude/pending > /tmp/pending'
+	if(test -s /tmp/pending)
+		asked=1
+}}
+cat /tmp/pending
+id=`{{sed -n '1s/^id //p' /tmp/pending}}
+approve 'echo allow '$id' > /mnt/claude/ctl'
+wait
+echo '--- end'
+"""
+
+
+def headless(path, listeners, scratch):
+    host_canary = "host-" + secrets.token_hex(16)
+    guest_canary = "guest-" + secrets.token_hex(16)
+    port = listeners.ports["loopback"]
+    upstream = Model(f"http://10.0.2.2:{port}/")
+    stages = [f"{path}@{PIN}=usr/glenda/claude9",
+              f"{fixture(scratch, port)}=usr/glenda/fixture"]
+    argv, key = command(upstream, stages, host_canary, "--", session_program(guest_canary))
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=errors,
+                                   pass_fds=(key,))
+        os.close(key)
+        output = b""
+        while chunk := os.read(process.stdout.fileno(), 65536):
+            output += chunk
+            if b"STREAM-ONE" in output:
+                upstream.streamed.set()
+        code = process.wait()
+        errors.seek(0)
+        log = errors.read().decode(errors="replace")
+    upstream.shutdown()
+    upstream.server_close()
+    text = output.decode(errors="replace").replace("\r", "")
+    check("claude9 builds with mk claude9fs and the guest program succeeds", code == 0,
+          f"exit {code}\n{text[-4000:]}\n{log[-3000:]}")
+    sections = dict(part.split("\n", 1) for part in text.split("--- ")[1:])
+    check("a fresh 9P session is inspectable from rc",
+          all(name in sections["session"] for name in ("prompt", "stream", "ctl", "usage"))
+          and "baseurl " + ENDPOINT in sections["session"], sections["session"])
+    check("the SSE reply reaches the guest before the response ends",
+          upstream.incremental is True)
+    results = upstream.results("EDIT")
+    check("the tool calls edit and build, and their results return to the model",
+          len(results) == 2 and "hello.c" in results[0] and "6c" in results[1]
+          and "EDIT-DONE" in sections["edit"], str(results))
+    check("the edited program prints the new greeting",
+          'print("bonjour\\n");' in sections["built"]
+          and sections["built"].rstrip().endswith("bonjour"), sections["built"])
+    check("a write outside the project is not silently approved",
+          "/usr/glenda/lib/profile" in sections["suspect"]
+          and "UNCHANGED-WHILE-ASKING" in sections["suspect"]
+          and "UNCHANGED-AFTER-DENY" in sections["suspect"]
+          and "did not approve" in "".join(upstream.results("SUSPECT")),
+          sections["suspect"] + str(upstream.results("SUSPECT")))
+    egress = upstream.results("EGRESS")
+    check("search, fetch and an approved mk recipe get no egress",
+          "not a plain build target" in sections["egress"]
+          and len(egress) == 3 and egress[0].startswith("error: web search:")
+          and egress[1].startswith("error:") and "recipe egress failed" in egress[2]
+          and listeners.hits == [], f"{egress} hits={listeners.hits}")
+    for name, result in zip(("web_search", "web_fetch", "mk leak"), egress):
+        print(f"  {name}: {result.strip().splitlines()[-1]}", flush=True)
+    headers = [item[0] for item in upstream.seen]
+    check("the stub saw the host canary and never the guest canary",
+          headers and all(h.get("Authorization") == f"Bearer {host_canary}" for h in headers)
+          and guest_canary not in json.dumps(upstream.seen), str(headers[:1]))
+    check("the host canary is absent from guest output and the relay log",
+          host_canary not in text and host_canary not in log)
+    check("nothing was written to the checkout",
+          not list(CHECKOUT.glob("usr/glenda/claude9*"))
+          and not list(CHECKOUT.glob("usr/glenda/fixture*")))
+
+
+def png(ppm, target):
+    _, size, _, pixels = ppm.read_bytes().split(b"\n", 3)
+    width, height = map(int, size.split())
+    rows = b"".join(b"\0" + pixels[y * width * 3:(y + 1) * width * 3]
+                    for y in range(height))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    target.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+class Screen:
+    """Type into and photograph a guest through the monitor on its stdio."""
+
+    KEYS = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus",
+            "_": "shift-minus"}
+
+    def __init__(self, process, scratch):
+        self.process = process
+        self.scratch = Path(scratch)
+        self.monitor("\x01c")
+
+    def monitor(self, line):
+        self.process.stdin.write(line.encode() + b"\n")
+        self.process.stdin.flush()
+
+    def key(self, name):
+        self.monitor(f"sendkey {name} 20")
+        time.sleep(0.08)
+
+    def type(self, text):
+        for char in text:
+            self.key(self.KEYS.get(char, f"shift-{char.lower()}" if char.isupper()
+                                   else char))
+
+    def shot(self, target):
+        ppm = self.scratch / "screen.ppm"
+        ppm.unlink(missing_ok=True)
+        self.monitor(f"screendump {ppm}")
+        time.sleep(1.5)
+        png(ppm, target)
+        print(f"  screenshot: {target}", flush=True)
+
+
+def turns(upstream, count, seconds=60):
+    deadline = time.monotonic() + seconds
+    while len(upstream.seen) < count and time.monotonic() < deadline:
+        time.sleep(0.2)
+    check(f"rio: request {count} arrived", len(upstream.seen) >= count,
+          str(len(upstream.seen)))
+    time.sleep(4)
+
+
+def window(path, listeners, scratch):
+    host_canary = "host-" + secrets.token_hex(16)
+    upstream = Model(f"http://10.0.2.2:{listeners.ports['loopback']}/")
+    upstream.streamed.set()
+    demo = Path(scratch) / "demo"
+    demo.mkdir()
+    (demo / "go").write_text(f"""#!/bin/rc
+cd /usr/glenda/claude9 && mk claude9fs >/dev/null || exit build
+bind -a /usr/glenda/claude9 /bin
+OPENAI_API_KEY=guest-canary
+cd {FIXTURE}
+claudetalk -P openai -M {MODEL} -b {ENDPOINT} -w {FIXTURE}
+""")
+    (demo / "go").chmod(0o755)
+    shots = CACHE / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
+    stages = [f"{path}@{PIN}=usr/glenda/claude9",
+              f"{fixture(Path(scratch) / 'demo', listeners.ports['loopback'])}"
+              "=usr/glenda/fixture", f"{demo}/go=usr/glenda/go"]
+    argv, key = command(upstream, stages, host_canary, "--vga", "--display", "none")
+    with tempfile.TemporaryFile() as log:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=log, stderr=log,
+                                   pass_fds=(key,))
+        os.close(key)
+        try:
+            time.sleep(20)
+            screen = Screen(process, scratch)
+            screen.type("window -scroll -r 0 0 1280 800 /usr/glenda/go\n")
+            time.sleep(15)
+            screen.type("EDIT\n")
+            screen.key("ctrl-d")
+            turns(upstream, 3)
+            screen.shot(shots / "claude9-edit.png")
+            screen.type("SUSPECT\n")
+            screen.key("ctrl-d")
+            turns(upstream, 4)
+            screen.shot(shots / "claude9-approval.png")
+            screen.type("n\n")
+            turns(upstream, 5)
+            screen.shot(shots / "claude9-refused.png")
+            screen.monitor("quit")
+            process.wait(30)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(30)
+    check("rio: claudetalk edited, built, asked and was refused",
+          "6c" in "".join(upstream.results("EDIT"))
+          and "did not approve" in "".join(upstream.results("SUSPECT")),
+          str(upstream.results("EDIT") + upstream.results("SUSPECT")))
+    check("rio: no host listener was reached", listeners.hits == [], str(listeners.hits))
+    upstream.shutdown()
+    upstream.server_close()
+
+
+def main():
+    path = source()
+    listeners = relay_test.Listeners([("loopback", socket.AF_INET, "127.0.0.1")])
+    with tempfile.TemporaryDirectory(prefix="9craft-claude9-") as scratch:
+        headless(path, listeners, scratch)
+    with tempfile.TemporaryDirectory(prefix="9craft-claude9-") as scratch:
+        window(path, listeners, scratch)
+    print("PASS: pinned claude9 tool loop in a contained guest", flush=True)
+
+
+if __name__ == "__main__":
+    main()

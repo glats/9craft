@@ -109,6 +109,23 @@ def main():
           code == 0 and "guard-ok" in out and len(modes) == 2
           and modes[0] == modes[1], out[-400:])
 
+    guarded = r"""
+	mkdir -p /usr/glenda/tmp
+	cp /root/tools/p9lint/go.mod /usr/glenda/tmp/m
+	cat /usr/glenda/tmp/m
+	rc -c 'echo x >>/root/tools/p9lint/go.mod' >[2]/dev/null
+	if(~ $status '') echo GUARD-WRITTEN
+	chmod +w /root/tools/p9lint/go.mod >[2]/dev/null
+	for(f in /root/boot /root/boot/getbin /root/tools /root/tools/p9lint/go.mod)
+		echo MODE `{ls -ld $f | awk '{print $1}'}
+"""
+    code, out, elapsed = exec_guest(guarded + "status=()\n", *flags)
+    modes = [line.split()[1] for line in out.splitlines() if line.startswith("MODE ")]
+    check("guarded files stay readable and unwritable",
+          code == 0 and len(modes) == 4
+          and all("r" in mode and "w" not in mode for mode in modes)
+          and "\nmodule " in out and "GUARD-WRITTEN" not in out, out[-600:])
+
     code, out, elapsed = exec_guest("echo before\nexit 7\n", *flags)
     check("guest failure exit 1", code == 1, f"{code}")
     check("guest output kept", "before" in out)

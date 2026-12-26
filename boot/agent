@@ -102,7 +102,6 @@ if(! test -x /tmp/go/p9lint){{
 	GOTMPDIR=/tmp/go/tmp
 	GOPATH=/tmp/go/path
 	cp /tools/p9lint/*.go /tools/p9lint/go.mod /tmp/go/src
-	chmod 644 /tmp/go/src/*
 	@{{cd /tmp/go/src && $GOROOT/bin/go build '-buildvcs=false' -o /tmp/go/p9lint .}}
 }}
 cd /

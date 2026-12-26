@@ -51,7 +51,6 @@ echo '--- in place'
 @{{cd /tools/p9lint && $GOROOT/bin/go build '-buildvcs=false' -o /tmp/go/inplace . >[2=1]}}
 mkdir /tmp/go/src
 cp /tools/p9lint/*.go /tools/p9lint/go.mod /tmp/go/src
-chmod 644 /tmp/go/src/*
 cd /tmp/go/src
 echo '--- cold'
 time $GOROOT/bin/go build '-buildvcs=false' -o /tmp/go/p9lint . >[2=1]

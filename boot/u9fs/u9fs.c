@@ -808,7 +808,7 @@ stat2dir(char *path, struct stat *st, Dir *d)
 	d->qid = stat2qid(st);
 	d->mode = plan9mode(st);
 	if(denywrite(path))
-		d->mode &= ~0666;
+		d->mode &= ~0222;
 	d->atime = st->st_atime;
 	d->mtime = st->st_mtime;
 	d->length = st->st_size;

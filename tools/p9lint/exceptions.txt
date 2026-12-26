@@ -1,0 +1,9 @@
+# Findings that are real but deliberately not fixed: they are upstream 9front
+# sources, and rewriting those needs its own decision, not a lint fix.  Each
+# line is <rule> <path> <reason>; a line that no longer matches a finding fails
+# tools/p9lint tests, so the list cannot rot.  This file is part of the
+# gate-approved protected set: adding an entry is a reviewed change, never an
+# agent's escape hatch.
+rc-dquote rc/bin/map upstream: exits "unknown feature" passes the quotes through as literal characters
+rc-dquote sys/src/cmd/map/map.rc upstream: exits "unknown feature" passes the quotes through as two words
+rc-bash-keyword sys/src/cmd/postscript/grabit/grabit.rc upstream: the option loop closes with a stray bourne `done` (grabit.rc ships like this)

@@ -1,0 +1,8 @@
+.PHONY: all clean
+
+all: hello
+
+hello:$O.hello
+
+clean:
+	rm -f *.[$OS] [$OS].hello

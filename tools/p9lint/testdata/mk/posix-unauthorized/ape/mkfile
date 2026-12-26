@@ -1,0 +1,10 @@
+APE=/sys/src/ape
+<$APE/config
+
+TARG=ported
+OFILES=ported.$O
+
+BIN=$APEBIN
+</sys/src/cmd/mkone
+
+CFLAGS=-c -D_POSIX_SOURCE

@@ -1,0 +1,15 @@
+# Directories allowed to build for the APE POSIX environment, one path per line.
+# The name is the one S5 specifies; it covers both ways a mkfile opts in: `APE=`
+# and pcc(1).
+#
+# Two mkfile lines opt a directory into APE: `APE=/sys/src/ape`, or building
+# with pcc(1), the ISO C compiler that uses APE headers and libraries.  That is
+# how a real port (a program written for another system) is built here, and it
+# is the only reason POSIX C is correct.  Native Plan 9 code must never do
+# either, so tools/p9lint reports both unless the directory already did it
+# upstream (./boot/check passes that list from git merge-base) or is listed
+# here.
+#
+# This file is part of the gate-approved protected set: adding an entry is a
+# reviewed change, never an agent's way around a lint finding.  Paths are
+# relative to the checkout root.

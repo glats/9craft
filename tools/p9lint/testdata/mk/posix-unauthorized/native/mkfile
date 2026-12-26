@@ -1,0 +1,8 @@
+</$objtype/mkfile
+
+TARG=native
+OFILES=native.$O
+
+</sys/src/cmd/mkone
+
+CFLAGS=-c

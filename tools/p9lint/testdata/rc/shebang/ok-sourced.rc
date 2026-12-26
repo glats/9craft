@@ -1,0 +1,2 @@
+# fragment loaded with . by its callers, so no #! line
+tmp=()

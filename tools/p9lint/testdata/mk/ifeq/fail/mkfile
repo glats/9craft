@@ -1,0 +1,8 @@
+ifeq ($(CC),pcc)
+CFLAGS=-posix
+endif
+
+TARG=hello
+OFILES=hello.$O
+
+</$objtype/mkfile

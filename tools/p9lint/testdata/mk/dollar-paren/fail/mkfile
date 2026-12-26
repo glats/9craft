@@ -1,0 +1,4 @@
+TARG=hello
+OFILES=$(TARG).$O
+
+</$objtype/mkfile

@@ -1,0 +1,5 @@
+#!/bin/rc
+PATH=/bin
+HOME=/usr/glade
+x=$1
+export $x

@@ -1,0 +1,5 @@
+#!/bin/rc
+if(test -f /lib/ndb/local)
+	echo yes
+if(~ $x y)
+	echo also

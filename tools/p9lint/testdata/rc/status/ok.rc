@@ -1,0 +1,5 @@
+#!/bin/rc
+if(! grep -s foo /lib/ndb/local)
+	echo missing
+if(! ~ $status '')
+	echo failed: $status

@@ -1,0 +1,4 @@
+#!/bin/rc
+config=/lib/ndb/local
+bin=/rc/bin/foo
+log=/sys/log/boot

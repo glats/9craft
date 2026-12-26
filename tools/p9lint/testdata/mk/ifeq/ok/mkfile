@@ -1,0 +1,10 @@
+TARG=hello
+OFILES=hello.$O
+
+</$objtype/mkfile
+
+hello.install:V:
+	if(~ $CC pcc)
+		cp hello /$objtype/bin/ape/hello
+	if not
+		cp hello /$objtype/bin/hello

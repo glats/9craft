@@ -56,6 +56,9 @@ sys/src/cmd/*/y.output
 /adm/timezone/local
 /sys/log/
 
+# tools/p9lint build output (the tests never write here; ./boot/check builds it).
+/tools/p9lint/p9lint
+
 # Disposable run state, cached verification results and the host u9fs build.
 /.9craft-cache/
 /boot/.cache/

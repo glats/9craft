@@ -1,0 +1,6 @@
+all:V: hello
+
+hello:$O.hello
+
+clean:V:
+	rm -f *.[$OS] [$OS].hello

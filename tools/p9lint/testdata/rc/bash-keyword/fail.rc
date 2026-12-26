@@ -1,0 +1,10 @@
+#!/bin/bash
+for(i in a b c); do
+	echo $i
+done
+if [ -f /lib/ndb/local ]; then
+	echo yes
+fi
+case $x in
+a) echo a;;
+esac

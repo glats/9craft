@@ -1,0 +1,7 @@
+# Initial profile
+if(~ $vgasize text none){
+	bind -a $home/bin/rc /bin
+	prompt=('term% ' '\t')
+	exec rc -i
+}
+if not . /sys/lib/dist/usr/glenda/lib/profile

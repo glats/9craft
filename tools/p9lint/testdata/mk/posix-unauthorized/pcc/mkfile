@@ -1,0 +1,10 @@
+</$objtype/mkfile
+
+TARG=ported
+OFILES=ported.$O
+
+</sys/src/cmd/mkone
+
+CC=pcc
+LD=pcc
+CFLAGS=-c -D_POSIX_SOURCE

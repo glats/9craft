@@ -1,0 +1,4 @@
+#!/bin/rc
+d=`{pwd}
+echo $d
+echo `{date}

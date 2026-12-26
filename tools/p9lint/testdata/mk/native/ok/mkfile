@@ -1,0 +1,12 @@
+</$objtype/mkfile
+
+TARG=hello
+OFILES=hello.$O
+
+</sys/src/cmd/mkone
+
+CFLAGS=-c
+hello.install:V:
+	mkdir -p /$objtype/bin
+	cp hello /$objtype/bin/hello
+	chmod 755 /$objtype/bin/hello

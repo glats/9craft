@@ -1,0 +1,4 @@
+#!/bin/rc
+config=/etc/plan9.ini
+bin=/usr/local/bin/foo
+log=/var/log/boot

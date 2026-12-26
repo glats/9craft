@@ -1,0 +1,4 @@
+TARG=hello
+VERSION=$(shell git describe)
+
+</$objtype/mkfile

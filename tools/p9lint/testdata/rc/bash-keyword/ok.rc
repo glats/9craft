@@ -1,0 +1,9 @@
+#!/bin/rc
+for(i in a b c)
+	echo $i
+if(test -f /lib/ndb/local)
+	echo yes
+switch($x){
+case a
+	echo a
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+grep -s foo /lib/ndb/local
+if [ $? -ne 0 ]
+	echo missing

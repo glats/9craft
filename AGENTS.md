@@ -75,7 +75,7 @@ C: `#include <u.h>` then `<libc.h>`; `nil` not `NULL`; `print`, not `printf`;
 ## Running 9front code
 
 Every run is a headless QEMU guest whose root is this checkout over 9P, and
-takes about 12 seconds.
+takes about 10 seconds.
 
 	./boot/exec -- 'rc program'        # disposable copy of the tree
 	./boot/exec -- -                   # same, program on stdin
@@ -95,3 +95,26 @@ To build one command inside the guest, give it a three-line mkfile:
 	</$objtype/mkfile
 	OFILES=x.$O
 	</sys/src/cmd/mkone
+
+## Before you offer a change
+
+	./boot/check          # ~112s: everything except a kernel rebuild
+	./boot/check --full   # ~138s: also rebuild and boot 9pc64
+
+It fails on a Unixism in a line you wrote, on a compiler warning on a line you
+wrote, on an rc script real rc(1) cannot parse, on a broken `mk` in a directory
+you touched, and on `./boot/test`, the diskless loop itself. Untracked files
+count, whole-file, so leaving work unstaged does not skip it.
+
+It first checks the tag **`gate-approved`**, which only the user creates or
+moves: it records which version of the checks were reviewed. A missing tag
+refuses to run (exit 2), and any diff from the tagged version of the protected
+paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,mkdirs,u9fs}`,
+`tools/p9lint/**`, `.gitignore` — fails (exit 1). Never create, move or delete
+it, and never edit a protected path to make a check pass; ask the user instead.
+
+Kernel rebuilds are hash-cached on non-doc `sys/src/9` sources, so a note there
+costs nothing; `--full` forces one. `./boot/test` always runs; keep it.
+
+Zone notes: `sys/src/9/AGENTS.md`, `sys/src/cmd/AGENTS.md`. Concepts and
+background: `wiki/index.md`.

@@ -277,6 +277,68 @@ func TestRcDquote(t *testing.T) {
 	wantClean(t, check(t, cfg, fixture("rc/dquote/ok.rc")))
 }
 
+func TestRcPrintf(t *testing.T) {
+	cfg := newConfig(t)
+	diags := check(t, cfg, fixture("rc/printf/fail.rc"))
+	wantRule(t, diags, RuleRcPrintf)
+	// A command position after `|`, `;` and a newline in a block, but never
+	// for an argument, inside an awk program, or in a heredoc body.
+	if len(diags) != 4 {
+		t.Errorf("want 4 command-position findings, got %v", diags)
+	}
+	wantClean(t, check(t, cfg, fixture("rc/printf/ok.rc")))
+	wantClean(t, check(t, cfg, fixture("rc/printf/ok-shadow.rc")))
+}
+
+// A continued line is still the same simple command, so the word that starts
+// it is not in command position: rc/printf/ok.rc covers `echo \\` + newline.
+func TestRcPrintfContinuedLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kept.rc")
+	body := "#!/bin/rc\necho \\\nprintf\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: dir, Upstream: map[string]bool{}}
+	wantClean(t, check(t, cfg, Spec{Path: path}))
+}
+
+// rc-printf must not fire anywhere in the committed tree.  Every `printf` in
+// rc/bin and acme/bin sits inside a quoted awk program, and a rule that
+// reported those would be unusable.  This walks every tracked file, not a
+// chosen directory list, so a script added later is covered by construction.
+func TestRcPrintfSilentOnTrackedTree(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Root: root, Upstream: upstreamPosix(t)}
+	tracked := trackedFiles(t, root)
+	var hits []Diagnostic
+	for rel := range tracked {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		src := mustRead(path)
+		if classify(rel, src) != kindRc || cfg.Exempt(rel, kindRc) {
+			continue
+		}
+		diags, err := cfg.Check(Spec{Path: path})
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		for _, d := range diags {
+			if d.Rule == RuleRcPrintf {
+				hits = append(hits, d)
+			}
+		}
+	}
+	if len(hits) != 0 {
+		t.Errorf("rc-printf fired on the committed tree:\n%v", hits)
+	}
+}
+
 func TestRcDangling(t *testing.T) {
 	cfg := newConfig(t)
 	diags := check(t, cfg, fixture("rc/dangling/fail.rc"))
@@ -564,7 +626,7 @@ func TestRuleTableNamesReplacements(t *testing.T) {
 		RulePlatform, RuleSpaceIndent, RuleSlash, RuleCmpZero,
 		RuleRcShebang, RuleRcExport, RuleRcDollarPar, RuleRcBracket,
 		RuleRcBashWord, RuleRcStatus, RuleRcArgs, RuleRcBraceVar,
-		RuleRcRedirect, RuleRcFHS, RuleRcDquote, RuleRcDangling,
+		RuleRcRedirect, RuleRcFHS, RuleRcDquote, RuleRcDangling, RuleRcPrintf,
 		RuleMkIfeq, RuleMkShell, RuleMkPhony, RuleMkTarget, RuleMkPrereq,
 		RuleMkVar, RuleMkPosix,
 	} {
@@ -584,6 +646,7 @@ func TestDiagnosticNamesReplacement(t *testing.T) {
 		"rc/bracket/fail.rc", "rc/bash-keyword/fail.rc", "rc/status/fail.rc",
 		"rc/args/fail.rc", "rc/brace-var/fail.rc", "rc/redirect/fail.rc",
 		"rc/fhs/fail.rc", "rc/dquote/fail.rc", "rc/dangling/fail.rc",
+		"rc/printf/fail.rc",
 		"mk/ifeq/fail/mkfile", "mk/shell/fail/mkfile", "mk/phony/fail/mkfile",
 		"mk/target/fail/mkfile", "mk/prereq/fail/mkfile", "mk/dollar-paren/fail/mkfile",
 	} {

@@ -1,0 +1,5 @@
+#!/bin/rc
+fn printf {
+	echo 'shadowed'
+}
+printf hi

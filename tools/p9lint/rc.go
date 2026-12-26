@@ -24,6 +24,7 @@ type rcScan struct {
 	status  []int
 	arglist []int
 	dangl   []int
+	cont    map[int]bool
 	hasbang bool
 }
 
@@ -102,7 +103,7 @@ func lintRc(c *Config, file, rel string, src []byte, mode fs.FileMode) []Diagnos
 			continue
 		}
 		assign := i+1 < len(s.toks) && s.toks[i+1].text == "="
-		first := cmdStart || t.line != wordLine
+		first := cmdStart || (t.line != wordLine && !s.cont[t.line])
 		wordLine = t.line
 		if first && !assign && !locally[t.text] {
 			switch {
@@ -114,6 +115,8 @@ func lintRc(c *Config, file, rel string, src []byte, mode fs.FileMode) []Diagnos
 				add(t.line, RuleRcBashWord, fmt.Sprintf("`%s` is bourne syntax: %s", t.text, rcBashKeywords[t.text]))
 				cmdStart = false
 				continue
+			case t.text == "printf":
+				add(t.line, RuleRcPrintf, "printf is not a command here: rc has no printf, so print with `echo` (`echo -n` for no trailing newline), or run `awk '{printf …}'` when a format is needed")
 			}
 		}
 		if assign {
@@ -184,7 +187,7 @@ func exportAssigns(src []byte) []int {
 }
 
 func lexRc(src []byte) rcScan {
-	var s rcScan
+	s := rcScan{cont: map[int]bool{}}
 	head := strings.TrimSpace(firstLine(src))
 	s.hasbang = strings.HasPrefix(head, "#!")
 	line := 1
@@ -204,7 +207,10 @@ func lexRc(src []byte) rcScan {
 				i++
 			}
 		case c == '\\' && i+1 < len(src) && src[i+1] == '\n':
+			// The escaped newline joins two source lines into one simple
+			// command, so the next line does not begin in command position.
 			line++
+			s.cont[line] = true
 			i += 2
 			atWordStart = true
 		case c == '\'':

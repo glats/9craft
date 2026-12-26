@@ -441,6 +441,7 @@ func ruleTable() string {
 		{RuleRcRedirect, "rc", ">[2=1]"},
 		{RuleRcFHS, "rc", "/lib, /sys/lib, /rc/bin"},
 		{RuleRcDquote, "rc", "'literal', $\"var, $#var or {block}"},
+		{RuleRcPrintf, "rc", "echo, or awk's printf when a format is needed"},
 		{RuleRcDangling, "rc", "a command after |, &&, ||, ^, > or \\ so the file cannot end mid-statement"},
 		{RuleMkIfeq, "mkfile", "rc if( … ) inside the recipe; <$file to include"},
 		{RuleMkShell, "mkfile", "`{cmd} in a recipe or assignment"},

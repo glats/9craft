@@ -1,0 +1,6 @@
+#!/bin/rc
+printf 'hello\n'
+echo a | printf '%s\n' b
+if(~ $x y)
+	printf '%s' $x
+echo one; printf two

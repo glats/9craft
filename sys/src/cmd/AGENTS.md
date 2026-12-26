@@ -9,6 +9,9 @@ Two kinds of thing live side by side:
 
 - **flat `.c` files** at this level, each one a command. `sys/src/cmd/mkfile`
   collects them from `ls` (`TARG=…` from every `*.c`) and links `$O.<name>`.
+  So a new command is one new `walk.c` and nothing else: no mkfile edit, no
+  directory, and `mk $O.walk` is enough. The subdirectory form below is only
+  for a command that needs its own flags or several objects.
 - **subdirectories**, each with its own `mkfile`, mostly three lines ending in
   `< /sys/src/cmd/mkone` (74 of them) or `mkmany` (17, for several programs).
 

@@ -14,6 +14,10 @@
   `"` does **not**: it is an ordinary character, so `echo "hi"` prints `"hi"`,
   quotes included. Only `$"name` is one value.
 - No `export`: `X=v` then `fn export X` (see `rc/bin/inst/defs`).
+- No `printf` command: `printf hi` in the guest says `printf: No such file or
+  directory: './printf'`. Print with `echo` (`echo -n` when the newline must
+  go), or run `awk` and use its `printf` when a format is needed. The rule is
+  `rc-printf`; `printf` as a C function is `fprintf(2)`.
 - Redirection is per descriptor: `>[2=1]`, `>[2]file`, `>>`. `2>&1` is not rc.
 - Heredocs are `<<'marker'` … `marker` and the marker matches at end of line;
   an unterminated one is a syntax error at EOF, and a tab-indented marker does

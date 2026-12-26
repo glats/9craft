@@ -25,6 +25,12 @@ in this session:
 `sys/man/INDEX` comes from the NAME sections via `tools/manindex`; never edit
 it. A command absent from the index has no page, so read `sys/src` directly.
 
+A new page is just the file: `sys/man/<section>/<name>`, a NAME line of the
+form `name \- one-line description`, and a SOURCE section naming the
+implementation. No mkfile lists it. Then regenerate the index on the host with
+`python3 tools/manindex`. Nothing validates troff — `./boot/check` lints C, rc
+and mkfile only — so render the page yourself with `man <name>` in the guest.
+
 ## Directory map
 
 | path | contents |
@@ -36,7 +42,7 @@ it. A command absent from the index has no page, so read `sys/src` directly.
 | `/amd64/include` | machine headers (`u.h`) |
 | `/sys/man` | manual; `/sys/man/INDEX` is the generated index |
 | `/amd64/bin`, `/amd64/lib` | this architecture's binaries and `.a` archives |
-| `/rc/bin` | `rc` scripts that appear in `/bin` |
+| `/rc/bin` | `rc` scripts that appear in `/bin`; no mkfile, a new script needs no build entry |
 | `/bin` | union of `/amd64/bin`, `/rc/bin`, `$home/bin/amd64`, `$home/bin/rc` |
 | `/lib` | data; `/lib/ndb` network database, `/lib/namespace` name space |
 | `/usr/glenda` | home, `$home`; `/tmp` is bound to `$home/tmp` |
@@ -71,6 +77,8 @@ it. A command absent from the index has no page, so read `sys/src` directly.
 C: `#include <u.h>` then `<libc.h>`; `nil` not `NULL`; `print`, not `printf`;
 `exits(nil)`, not `exit(0)`. Style: style(6). `/sys/src/ape` and
 `/amd64/bin/ape` are POSIX emulation for imported programs, never for native code.
+Character tests (`isspace`, `isdigit`, `isalpha`, `toupper`) are separate: they
+are macros over `_ctype[]` in `<ctype.h>`, not declared by `<libc.h>`.
 
 ## Running 9front code
 

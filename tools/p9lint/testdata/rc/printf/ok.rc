@@ -1,0 +1,12 @@
+#!/bin/rc
+echo hello
+echo -n hello
+awk '{ printf "%s\n", $1 }'
+awk -v 'fmt=%s\n' 'BEGIN{ printf fmt, "x" }'
+x=printf
+echo printf
+echo \
+	printf
+cat <<'EOT'
+printf is data here
+EOT

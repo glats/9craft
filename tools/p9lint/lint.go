@@ -32,6 +32,7 @@ const (
 	RuleRcFHS       = "rc-fhs-path"
 	RuleRcDquote    = "rc-dquote"
 	RuleRcDangling  = "rc-dangling"
+	RuleRcPrintf    = "rc-printf"
 
 	RuleMkIfeq   = "mk-ifeq"
 	RuleMkShell  = "mk-shell"

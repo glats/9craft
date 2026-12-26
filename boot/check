@@ -58,6 +58,7 @@ PROTECTED = (
     "boot/getbin",
     "boot/plan9.ini",
     "boot/iso.pin",
+    "boot/sync",
     "boot/mkdirs",
     "boot/u9fs",
     "boot/agent",

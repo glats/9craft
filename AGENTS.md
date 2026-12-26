@@ -127,7 +127,7 @@ move it only after reading the full diff of the protected paths and confirming
 every change is intended and verified; never use it to get a weakened or
 failing check through, and report what was approved. Never delete the tag or
 disable signing. A missing tag refuses to run (exit 2), and any diff from the
-tagged version of the protected paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,mkdirs,u9fs,agent,relay,test-relay,test-claude9,test-p9lint}`,
+tagged version of the protected paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,sync,mkdirs,u9fs,agent,relay,test-relay,test-claude9,test-p9lint}`,
 `tools/p9lint/**`, `.gitignore` — fails (exit 1). Never edit a protected path
 to make a check pass; ask the user instead.
 

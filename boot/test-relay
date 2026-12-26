@@ -410,18 +410,20 @@ def relay_limits():
         (outside / "dotted/.ssh").mkdir(parents=True)
         (outside / "linked").mkdir()
         (outside / "linked/key").symlink_to("/etc/passwd")
+        (outside / "archive").write_bytes(b"not the pinned archive")
         accepted = []
         for spec in (f"{CHECKOUT}/usr/glenda=x", f"{CHECKOUT}=x", f"{Path.home()}=x",
                      "/=x", f"{outside}/dotted=x", f"{outside}/linked=x",
                      f"{outside}/plain=../x", f"{outside}/plain=/x",
-                     f"{outside}/plain@{'0' * 40}=x"):
+                     f"{outside}/plain@{'0' * 40}=x",
+                     f"{outside}/archive@{'0' * 64}=x"):
             try:
                 module.staged(spec)
                 accepted.append(spec)
             except SystemExit:
                 pass
         check("--stage refuses the checkout, home, dot names, links, escapes and "
-              "unverified commits", not accepted and module.staged(f"{outside}/plain=x"),
+              "unverified pins", not accepted and module.staged(f"{outside}/plain=x"),
               str(accepted))
 
     def ask(url, payload, budget=5):

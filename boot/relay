@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Boot a contained 9front guest whose only extra route is one model relay.
 
-Usage: boot/relay --upstream URL --model NAME [options] -- '<rc>'
-       boot/relay --upstream URL --model NAME [options]      # interactive
+Usage: boot/relay [--upstream URL --model NAME] [options] -- '<rc>'
+       boot/relay [--upstream URL --model NAME] [options]      # interactive
+
+Without --upstream there is no relay: the guest has only the root 9P forward.
 
 The guest is served a disposable tree holding the committed source (git HEAD),
 the runtime binaries and what --stage names, nothing else.  --stage REPO@HASH=DEST
 exports one verified commit of a repository outside the checkout; --stage
-PATH=DEST copies a file or directory outside the checkout that has no symlink
-or dot name.  DEST is a new path in the guest tree.  Its network is
+ARCHIVE@SHA256=DEST unpacks a tar archive with that digest; --stage PATH=DEST
+copies a file or directory outside the checkout that has no symlink or dot
+name.  DEST is a new path in the guest tree.  Its network is
 restrict=on with two forwards: the root 9P channel of boot/exec, and
 10.0.2.100:8080, which reaches a relay that accepts only
 POST /v1/chat/completions, discards every guest header and calls the one
@@ -19,6 +22,7 @@ With a program the exit status is that of boot/exec.  Without one the serial
 console is interactive (quit with Ctrl-a x); --vga adds a screen running rio.
 """
 import argparse
+import hashlib
 import http.client
 import http.server
 import importlib.machinery
@@ -269,10 +273,10 @@ def export(repository, commit, target):
 
 
 def staged(spec):
-    """Validate one --stage argument into (source, commit or None, destination)."""
+    """Validate one --stage argument into (source, pin or None, destination)."""
     source, _, dest = spec.rpartition("=")
-    pinned = re.fullmatch(r"(.+)@([0-9a-f]{40})", source)
-    source, commit = pinned.groups() if pinned else (source, None)
+    pinned = re.fullmatch(r"(.+)@([0-9a-f]{40}|[0-9a-f]{64})", source)
+    source, pin = pinned.groups() if pinned else (source, None)
     target = PurePosixPath(dest)
     if not source or not target.parts or target.is_absolute() or ".." in target.parts:
         raise SystemExit(f"boot/relay: --stage {spec}: want SRC[@HASH]=relative/dest")
@@ -282,13 +286,20 @@ def staged(spec):
             or Path.home().is_relative_to(path):
         raise SystemExit(f"boot/relay: --stage {spec}: source must be outside the "
                          "checkout and must not contain it or the home directory")
-    if commit:
+    if pin and len(pin) == 64:
+        if not path.is_file():
+            raise SystemExit(f"boot/relay: --stage {spec}: no such archive")
+        with path.open("rb") as handle:
+            found = hashlib.file_digest(handle, "sha256").hexdigest()
+        if found != pin:
+            raise SystemExit(f"boot/relay: --stage {spec}: digest is {found}")
+    elif pin:
         try:
             git(path, "fsck", "--no-dangling", "--no-progress")
-            found = git(path, "rev-parse", "--verify", f"{commit}^{{commit}}")
+            found = git(path, "rev-parse", "--verify", f"{pin}^{{commit}}")
         except subprocess.CalledProcessError as error:
             raise SystemExit(f"boot/relay: --stage {spec}: {error.stderr.strip()}")
-        if found != commit:
+        if found != pin:
             raise SystemExit(f"boot/relay: --stage {spec}: not a commit hash")
     else:
         if not (path.is_file() or path.is_dir()):
@@ -299,7 +310,7 @@ def staged(spec):
                     piece for name in names[1:]
                     for piece in name.relative_to(given).parts)]):
             raise SystemExit(f"boot/relay: --stage {spec}: symlink or dot name")
-    return path, commit, target
+    return path, pin, target
 
 
 def sanitized_copy(destination, stages):
@@ -310,14 +321,17 @@ def sanitized_copy(destination, stages):
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cp", "-a", "--reflink=always", "--", str(CHECKOUT / name),
                         str(target)], check=True)
-    for source, commit, dest in stages:
+    for source, pin, dest in stages:
         target = destination / dest
         if target.exists():
             raise SystemExit(f"boot/relay: --stage destination exists: {dest}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        if commit:
+        if pin and len(pin) == 64:
             target.mkdir()
-            export(source, commit, target)
+            subprocess.run(["tar", "-xf", str(source), "-C", str(target)], check=True)
+        elif pin:
+            target.mkdir()
+            export(source, pin, target)
         elif source.is_dir():
             shutil.copytree(source, target, symlinks=True)
         else:
@@ -328,8 +342,8 @@ def sanitized_copy(destination, stages):
                              f"{path.relative_to(destination)}")
 
 
-def contain(guest, vga, display, interactive, stages):
-    """Make boot/exec build the sanitized tree and the two-forward QEMU argv."""
+def contain(guest, vga, display, interactive, stages, relayed):
+    """Make boot/exec build the sanitized tree and the contained QEMU argv."""
     base = guest.qemu_argv
     connector = f"{shlex.quote(str(Path(__file__).resolve()))} --connect"
 
@@ -338,7 +352,8 @@ def contain(guest, vga, display, interactive, stages):
         at = argv.index("-netdev") + 1
         if "restrict=on" not in argv[at].split(",") or "hostfwd" in argv[at]:
             guest.fail("boot/exec no longer restricts the guest network")
-        argv[at] += f",guestfwd=tcp:{GUEST_ADDRESS}-cmd:{connector}"
+        if relayed:
+            argv[at] += f",guestfwd=tcp:{GUEST_ADDRESS}-cmd:{connector}"
         if vga:
             shown = ["-display", display] if display else []
             if not display and not interactive:
@@ -362,17 +377,17 @@ def contain(guest, vga, display, interactive, stages):
 
 def main():
     parser = argparse.ArgumentParser(
-        usage="%(prog)s --upstream URL --model NAME [options] [-- '<rc>']",
+        usage="%(prog)s [--upstream URL --model NAME] [options] [-- '<rc>']",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--upstream", required=True, help="the one URL the relay calls")
-    parser.add_argument("--model", required=True, help="the one model a request may name")
+    parser.add_argument("--upstream", help="the one URL the relay calls")
+    parser.add_argument("--model", help="the one model a request may name")
     parser.add_argument("--key-fd", type=int, help="read the API key from this descriptor")
     parser.add_argument("--max-requests", type=int, default=40)
     parser.add_argument("--max-tokens", type=int, default=8192,
                         help="output token ceiling per request")
     parser.add_argument("--max-seconds", type=float, default=3600,
                         help="relay lifetime")
-    parser.add_argument("--stage", action="append", default=[], metavar="SRC[@HASH]=DEST",
+    parser.add_argument("--stage", action="append", default=[], metavar="SRC[@PIN]=DEST",
                         help="copy one named outside source into the guest tree")
     parser.add_argument("--vga", action="store_true", help="give the guest a screen")
     parser.add_argument("--display", help="QEMU -display value for --vga")
@@ -381,6 +396,9 @@ def main():
                         help="seconds for a program run")
     parser.add_argument("script", nargs="?", help="rc program; '-' reads standard input")
     args = parser.parse_args()
+    if bool(args.upstream) != bool(args.model) \
+            or args.key_fd is not None and not args.upstream:
+        parser.error("--upstream and --model go together, and a key needs them")
     program = sys.stdin.read() if args.script == "-" else args.script
     if program is not None and not program.endswith("\n"):
         program += "\n"
@@ -398,17 +416,19 @@ def main():
         subprocess.run(["make", "-s", "-C", str(CHECKOUT / "boot/u9fs")], check=True)
     stages = [staged(spec) for spec in args.stage]
     guest = load_exec()
-    contain(guest, args.vga, args.display, program is None, stages)
+    contain(guest, args.vga, args.display, program is None, stages, bool(args.upstream))
     guest.RUNS.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="9craft-relay-") as private:
         os.environ[SOCKET_ENV] = f"{private}/s"
-        try:
-            relay = Relay(os.environ[SOCKET_ENV], args.upstream, args.model, key,
-                          args.max_requests, args.max_tokens, args.max_seconds)
-        except ValueError as error:
-            raise SystemExit(f"boot/relay: {error}")
-        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        relay = None
+        if args.upstream:
+            try:
+                relay = Relay(os.environ[SOCKET_ENV], args.upstream, args.model, key,
+                              args.max_requests, args.max_tokens, args.max_seconds)
+            except ValueError as error:
+                raise SystemExit(f"boot/relay: {error}")
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
         run_dir, lock, nonce = guest.claim()
         log = guest.RUNS / f"{nonce}.log"
         try:
@@ -420,8 +440,9 @@ def main():
                 (run_dir / "usr/glenda/lib/profile").write_text(SERIAL_PROFILE)
             return guest.run(run_dir, log, program, args.timeout, args.tcg)
         finally:
-            relay.shutdown()
-            relay.server_close()
+            if relay:
+                relay.shutdown()
+                relay.server_close()
             guest.drop(run_dir)
             log.unlink(missing_ok=True)
             (guest.RUNS / f"{nonce}.lock").unlink(missing_ok=True)

@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Build tools/p9lint with native Go in an offline contained guest and run it.
+
+The official plan9/amd64 distribution is fetched once into a host cache outside
+the checkout, checked for size and SHA-256, and unpacked into the disposable
+tree only.  The guest has no route but its root 9P channel.  It builds p9lint
+twice with its caches on ramfs, lints the passing and failing rc/printf
+fixtures, and reports times, sizes and memory.
+"""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "9craft"
+VERSION = "go1.27.5"
+ARCHIVE = f"{VERSION}.plan9-amd64.tar.gz"
+SIZE = 69202244
+SHA256 = "4e68221ac2e0e83fef074519599b887984846bcb774f2c60cf97bfd2e8fe6c6a"
+GOROOT = f"/sys/lib/{VERSION}/go"
+FIXTURES = "tools/p9lint/testdata/rc/printf"
+
+PROGRAM = f"""GOROOT={GOROOT}
+GOTOOLCHAIN=local
+GOPROXY=off
+GOENV=off
+mkdir /tmp/go
+ramfs -m /tmp/go
+mkdir /tmp/go/cache /tmp/go/tmp /tmp/go/path
+GOCACHE=/tmp/go/cache
+GOTMPDIR=/tmp/go/tmp
+GOPATH=/tmp/go/path
+echo '--- version'
+$GOROOT/bin/go version
+$GOROOT/bin/go env GOHOSTOS GOHOSTARCH
+echo '--- toolchain'
+du -s $GOROOT
+echo '--- idle'
+cat /dev/swap
+@{{while(){{
+	grep user /dev/swap
+	du -s /tmp/go | awk '{{print $1, "ramfs"}}'
+	sleep 1
+}}}} >/tmp/samples >[2]/dev/null &
+sampler=$apid
+echo '--- in place'
+@{{cd /tools/p9lint && $GOROOT/bin/go build '-buildvcs=false' -o /tmp/go/inplace . >[2=1]}}
+mkdir /tmp/go/src
+cp /tools/p9lint/*.go /tools/p9lint/go.mod /tmp/go/src
+chmod 644 /tmp/go/src/*
+cd /tmp/go/src
+echo '--- cold'
+time $GOROOT/bin/go build '-buildvcs=false' -o /tmp/go/p9lint . >[2=1]
+if(! test -x /tmp/go/p9lint) exit build
+echo '--- warm'
+time $GOROOT/bin/go build '-buildvcs=false' -o /tmp/go/p9lint.warm . >[2=1]
+echo kill >/proc/$sampler/note
+echo '--- samples'
+cat /tmp/samples
+echo '--- cache'
+du -s /tmp/go/cache /tmp/go/p9lint
+cd /
+echo '--- ok'
+/tmp/go/p9lint -root / -testdata {FIXTURES}/ok.rc >[2=1]
+echo 'status:' $status
+echo '--- fail'
+/tmp/go/p9lint -root / -testdata {FIXTURES}/fail.rc >[2=1]
+echo 'status:' $status
+echo '--- end'
+"""
+
+
+def check(name, condition, detail=""):
+    if not condition:
+        raise SystemExit(f"boot/test-p9lint: FAIL {name}{': ' + detail if detail else ''}")
+    print(f"ok {name}{(' — ' + detail) if detail else ''}", flush=True)
+
+
+def archive():
+    """The verified distribution in the unserved cache, fetched on first use."""
+    path = CACHE / "src/go" / ARCHIVE
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_suffix(".part")
+        urllib.request.urlretrieve(f"https://go.dev/dl/{ARCHIVE}", part)
+        part.rename(path)
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    check("the Go archive has the pinned size and SHA-256",
+          path.stat().st_size == SIZE and digest == SHA256,
+          f"{path.stat().st_size} bytes, {digest}")
+    return path
+
+
+def main():
+    done = subprocess.run(
+        [str(CHECKOUT / "boot/relay"), "--stage",
+         f"{archive()}@{SHA256}=sys/lib/{VERSION}", "--timeout", "900", "--", PROGRAM],
+        capture_output=True, text=True)
+    text = done.stdout.replace("\r", "")
+    check("the guest program succeeds", done.returncode == 0,
+          f"exit {done.returncode}\n{text[-4000:]}\n{done.stderr[-3000:]}")
+    sections = dict(part.split("\n", 1) for part in text.split("--- ")[1:])
+    argv = next(line for line in done.stderr.splitlines() if "qemu argv" in line)
+    check("the guest is offline: restricted, with the root 9P forward alone",
+          "restrict=on" in argv and argv.count("guestfwd=") == 1, argv)
+    check("native Go runs as plan9/amd64",
+          f"go version {VERSION} plan9/amd64" in sections["version"]
+          and sections["version"].split()[-2:] == ["plan9", "amd64"],
+          " ".join(sections["version"].split()))
+    check("Go cannot lock a module on the 9P root, so it builds from a ramfs copy",
+          "exclusive use not supported" in sections["in place"],
+          sections["in place"].strip())
+    check("p9lint accepts the passing fixture",
+          "rc-printf" not in sections["ok"] and re.search(r"^status: *$", sections["ok"], re.M),
+          sections["ok"].strip())
+    check("p9lint rejects the failing fixture with rc-printf and its replacement",
+          "rc-printf" in sections["fail"] and "echo" in sections["fail"]
+          and re.search(r"^status: .*\b1$", sections["fail"], re.M), sections["fail"].strip())
+    check("nothing was written to the checkout",
+          not (CHECKOUT / "sys/lib" / VERSION).exists()
+          and not (CHECKOUT / "tools/p9lint/p9lint").exists())
+
+    page = int(re.search(r"(\d+) pagesize", sections["idle"]).group(1))
+    used, total = map(int, re.search(r"(\d+)/(\d+) user", sections["idle"]).groups())
+    peak = max(int(n) for n in re.findall(r"^(\d+)/\d+ user", sections["samples"], re.M))
+    ramfs = max(int(n) for n in re.findall(r"^(\d+) ramfs", sections["samples"], re.M))
+    mib = lambda pages: f"{pages * page / 2**20:.0f} MiB"
+    real = lambda section: re.search(r"([\d.]+)r", sections[section]).group(1)
+    kib = lambda line: int(line.split()[0])
+    cache, binary = map(kib, sections["cache"].strip().splitlines())
+    print(f"  cold build {real('cold')}s, warm build {real('warm')}s\n"
+          f"  toolchain {kib(sections['toolchain'])} KiB as seen by guest du\n"
+          f"  user memory idle {mib(used)}, sampled peak {mib(peak)} of {mib(total)}\n"
+          f"  ramfs sampled peak {ramfs} KiB, GOCACHE after both builds {cache} KiB, "
+          f"binary {binary} KiB", flush=True)
+    print("PASS: native Go built p9lint offline and both fixtures behave", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

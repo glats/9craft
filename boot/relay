@@ -10,8 +10,8 @@ The guest is served a disposable tree holding the committed source (git HEAD),
 the runtime binaries and what --stage names, nothing else.  --stage REPO@HASH=DEST
 exports one verified commit of a repository outside the checkout; --stage
 ARCHIVE@SHA256=DEST unpacks a tar archive with that digest; --stage PATH=DEST
-copies a file or directory outside the checkout that has no symlink or dot
-name.  DEST is a new path in the guest tree.  Its network is
+copies a file or directory outside the checkout that has no symlink, and no dot
+name inside it or on its path.  DEST is a new path in the guest tree.  Its network is
 restrict=on with two forwards: the root 9P channel of boot/exec, and
 10.0.2.100:8080, which reaches a relay that accepts only
 POST /v1/chat/completions, discards every guest header and calls the one
@@ -324,9 +324,10 @@ def staged(spec):
             raise SystemExit(f"boot/relay: --stage {spec}: no such file or directory")
         names = [given, *given.rglob("*")]
         if any(name.is_symlink() for name in names) \
-                or any(part.startswith(".") for part in [path.name, *(
-                    piece for name in names[1:]
-                    for piece in name.relative_to(given).parts)]):
+                or any(part.startswith(".") for part in [
+                    *Path(os.path.abspath(given)).parts, *path.parts, *(
+                        piece for name in names[1:]
+                        for piece in name.relative_to(given).parts)]):
             raise SystemExit(f"boot/relay: --stage {spec}: symlink or dot name")
     return path, pin, target
 

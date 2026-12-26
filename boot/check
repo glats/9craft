@@ -60,6 +60,7 @@ PROTECTED = (
     "boot/iso.pin",
     "boot/mkdirs",
     "boot/u9fs",
+    "boot/agent",
     "boot/relay",
     "boot/test-relay",
     "boot/test-claude9",

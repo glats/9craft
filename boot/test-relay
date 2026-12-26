@@ -412,6 +412,8 @@ def relay_limits():
         outside = Path(scratch)
         (outside / "plain").mkdir()
         (outside / "dotted/.ssh").mkdir(parents=True)
+        (outside / ".hidden/sub").mkdir(parents=True)
+        (outside / "via").symlink_to(outside / ".hidden")
         (outside / "linked").mkdir()
         (outside / "linked/key").symlink_to("/etc/passwd")
         (outside / "archive").write_bytes(b"not the pinned archive")
@@ -419,6 +421,7 @@ def relay_limits():
         for spec in (f"{CHECKOUT}/usr/glenda=x", f"{CHECKOUT}=x", f"{Path.home()}=x",
                      "/=x", f"{outside}/dotted=x", f"{outside}/linked=x",
                      f"{outside}/plain=../x", f"{outside}/plain=/x",
+                     f"{outside}/.hidden/sub=x", f"{outside}/via/sub=x",
                      f"{outside}/plain@{'0' * 40}=x",
                      f"{outside}/archive@{'0' * 64}=x"):
             try:
@@ -429,6 +432,11 @@ def relay_limits():
         check("--stage refuses the checkout, home, dot names, links, escapes and "
               "unverified pins", not accepted and module.staged(f"{outside}/plain=x"),
               str(accepted))
+        done = subprocess.run(
+            [str(CHECKOUT / "boot/agent"), "--upstream", "http://127.0.0.1:9/"],
+            capture_output=True, text=True, env=dict(os.environ, HOME=scratch))
+        check("boot/agent keeps the default key for the default upstream",
+              done.returncode == 2 and "--key-file" in done.stderr, done.stderr[-500:])
 
     def ask(url, payload, budget=5):
         with tempfile.TemporaryDirectory() as private:

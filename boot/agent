@@ -116,8 +116,12 @@ def main():
         usage="%(prog)s [--project DIR] [--key-file FILE] [boot/relay options]",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", help="directory outside the checkout to work on")
-    parser.add_argument("--key-file", default=KEY_FILE, type=Path)
+    parser.add_argument("--upstream", default=UPSTREAM)
+    parser.add_argument("--key-file", type=Path)
     args, extra = parser.parse_known_args()
+    if args.upstream != UPSTREAM and args.key_file is None:
+        parser.error("another --upstream needs its own --key-file; "
+                     "the Ollama key goes to Ollama only")
 
     claude9 = load("test-claude9")
     go = load("test-p9lint")
@@ -140,8 +144,8 @@ def main():
                   f"{scratch}/go=usr/glenda/go",
                   f"{scratch}/check=usr/glenda/check",
                   f"{scratch}/riostart=usr/glenda/bin/rc/riostart"]
-        key = os.open(args.key_file, os.O_RDONLY)
-        argv = [str(CHECKOUT / "boot/relay"), "--upstream", UPSTREAM, "--model", MODEL,
+        key = os.open(args.key_file or KEY_FILE, os.O_RDONLY)
+        argv = [str(CHECKOUT / "boot/relay"), "--upstream", args.upstream, "--model", MODEL,
                 "--key-fd", str(key), "--vga", *LIMITS]
         for stage in stages:
             argv += ["--stage", stage]

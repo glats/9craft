@@ -1680,7 +1680,7 @@ useropen(Fid *fid, int omode, char **ep)
 	char *rpath;
 
 	/* boot and tools are host-executed, so the guest never writes them */
-	if((omode&3) != OREAD && denywrite(fid->path)){
+	if(((omode&3) != OREAD || (omode&OTRUNC)) && denywrite(fid->path)){
 		*ep = Eperm;
 		return -1;
 	}

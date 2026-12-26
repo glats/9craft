@@ -111,6 +111,21 @@ def main():
 
     guarded = r"""
 	mkdir -p /usr/glenda/tmp
+	cd /usr/glenda/tmp
+	cat > trunc.c <<'EOF'
+#include <u.h>
+#include <libc.h>
+
+void
+main(void)
+{
+	if(open("/root/tools/p9lint/go.mod", OREAD|OTRUNC) >= 0)
+		print("GUARD-TRUNCATED\n");
+	exits(nil);
+}
+EOF
+	6c -w trunc.c && 6l -o trunc trunc.6 || exit build
+	./trunc
 	cp /root/tools/p9lint/go.mod /usr/glenda/tmp/m
 	cat /usr/glenda/tmp/m
 	rc -c 'echo x >>/root/tools/p9lint/go.mod' >[2]/dev/null
@@ -124,7 +139,8 @@ def main():
     check("guarded files stay readable and unwritable",
           code == 0 and len(modes) == 4
           and all("r" in mode and "w" not in mode for mode in modes)
-          and "\nmodule " in out and "GUARD-WRITTEN" not in out, out[-600:])
+          and "\nmodule " in out and "GUARD-WRITTEN" not in out
+          and "GUARD-TRUNCATED" not in out, out[-600:])
 
     code, out, elapsed = exec_guest("echo before\nexit 7\n", *flags)
     check("guest failure exit 1", code == 1, f"{code}")

@@ -75,7 +75,7 @@ C: `#include <u.h>` then `<libc.h>`; `nil` not `NULL`; `print`, not `printf`;
 ## Running 9front code
 
 Every run is a headless QEMU guest whose root is this checkout over 9P, and
-takes about 30 seconds.
+takes about 12 seconds.
 
 	./boot/exec -- 'rc program'        # disposable copy of the tree
 	./boot/exec -- -                   # same, program on stdin

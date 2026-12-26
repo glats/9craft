@@ -49,12 +49,18 @@ sys/src/cmd/*/y.output
 # Kernel images and per-architecture build output.
 /sys/src/9/*/9*
 
-# Mutable guest state.  The guest runs as glenda and writes here.
+# Mutable guest state.  The guest runs as glenda and writes here, and
+# boot/mkdirs seeds configuration the guest needs from sys/lib/dist.
 /usr/glenda/
+/lib/ndb/
+/adm/timezone/local
+/sys/log/
 
-# Disposable run state and cached verification results from boot/.
+# Disposable run state, cached verification results and the host u9fs build.
 /.9craft-cache/
 /boot/.cache/
+/boot/u9fs/*.o
+/boot/u9fs/u9fs
 
 # Logs (upstream tracks one) and patch/merge droppings.
 *.log

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Create the untracked runtime layout the guest needs, keeping local edits.
+
+Usage: boot/mkdirs [root]   (default: this checkout)
+
+The root is the tree u9fs exports as the guest's filesystem; boot/exec and
+boot/test pass a disposable copy, boot/qemu passes the checkout.
+"""
+import pathlib
+import shutil
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+CHECKOUT = HERE.parent
+DIST = "sys/lib/dist"
+DIRS = ("bin", "dev", "env", "fd", "mnt", "n", "net", "proc", "root", "srv",
+        "tmp", "usr/glenda/bin/rc", "usr/glenda/bin/amd64", "usr/glenda/tmp",
+        "sys/log")
+COPIES = (("usr", "usr"), ("ndb", "lib/ndb"), ("adm/timezone", "adm/timezone"))
+
+
+def tracked(root):
+    """Paths Git knows, so a seeded file never takes over a tracked one."""
+    try:
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True,
+                             capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return set(out.decode().split("\0"))
+
+
+def copy_missing(src, dst, repo, root):
+    if not src.is_dir():
+        return
+    for path in src.rglob("*"):
+        target = dst / path.relative_to(src)
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif not target.exists():
+            if repo is not None and str(target.relative_to(root)) in repo:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else CHECKOUT).resolve()
+    for line in (CHECKOUT / "sys/lib/rootstub").read_text().splitlines():
+        if line.startswith("mkdir -p "):
+            (root / line.split(" ", 2)[2]).mkdir(parents=True, exist_ok=True)
+    for name in DIRS:
+        (root / name).mkdir(parents=True, exist_ok=True)
+    profile = root / "usr/glenda/lib/profile"
+    if not profile.exists():
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(HERE / "profile", profile)
+    repo = tracked(root)
+    for src, dst in COPIES:
+        copy_missing(root / DIST / src, root / dst, repo, root)
+
+
+if __name__ == "__main__":
+    main()

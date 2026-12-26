@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Boot 9front amd64 in QEMU with this checkout as its writable 9P root.
+# u9fs runs as a QEMU child on 10.0.2.1:564, so the host opens no listening
+# port.  Interactive and in write mode: guest edits land in the served tree,
+# and u9fs hides and denies its .git.  Quit the serial console with Ctrl-a x.
+set -euo pipefail
+checkout=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd -- "$checkout"
+
+usage() {
+	cat <<'EOF'
+usage: boot/qemu [-vga] [-root dir] [-m memory] [-smp cpus] [-tcg]
+                 [-kernel file] [-ini file] [-- qemu-options...]
+Boot amd64 9front with the served tree as root over 9P.  Defaults: serial
+console, 2G RAM, 2 CPUs, KVM when accessible, this checkout as the tree.
+Exit the serial console with Ctrl-a x.
+EOF
+}
+die() { echo "boot/qemu: $*" >&2; exit 1; }
+
+root=$checkout
+kernel=
+ini=
+mem=2G
+smp=2
+vga=false
+accel=(-accel tcg)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+	accel=(-accel kvm -cpu host,migratable=off)
+fi
+while (($#)); do
+	case $1 in
+	-h|--help) usage; exit 0 ;;
+	-vga) vga=true; shift ;;
+	-tcg) accel=(-accel tcg); shift ;;
+	-root|-kernel|-ini|-m|-smp)
+		(($# >= 2)) || die "$1 requires a value"
+		case $1 in
+		-root) root=$2 ;;
+		-kernel) kernel=$2 ;;
+		-ini) ini=$2 ;;
+		-m) mem=$2 ;;
+		-smp) smp=$2 ;;
+		esac
+		shift 2 ;;
+	--) shift; break ;;
+	*) usage >&2; die "unknown option: $1" ;;
+	esac
+done
+[[ $smp =~ ^[1-9][0-9]*$ ]] || die '-smp requires a positive integer'
+root=$(cd -- "$root" && pwd -P) || die "no such tree: $root"
+kernel=${kernel:-$root/amd64/9pc64}
+ini=${ini:-$root/boot/plan9.ini}
+command -v qemu-system-x86_64 >/dev/null || die 'install qemu-system-x86_64'
+[[ -f $kernel ]] || die "missing kernel: $kernel; run boot/getbin"
+[[ -x $root/amd64/bin/rc ]] || die "missing runtime in $root; run boot/getbin"
+[[ -f $ini ]] || die "missing configuration: $ini"
+
+boot/mkdirs "$root"
+make -s -C boot/u9fs
+
+# QEMU starts boot/u9fs/serve once per connection, inheriting P9CRAFT_ROOT and
+# this working directory; a relative command keeps spaces in $PWD harmless.
+export P9CRAFT_ROOT=$root
+network='user,id=net0,guestfwd=tcp:10.0.2.1:564-cmd:boot/u9fs/serve'
+graphics=(-display none)
+append='console=0 baud=115200 vgasize=text'
+if $vga; then
+	graphics=(-vga std)
+	append='console=0 baud=115200 monitor=vesa vgasize=1280x800x32 mouseport=ps2intellimouse'
+fi
+exec qemu-system-x86_64 "${accel[@]}" -m "$mem" -smp "$smp" \
+	"${graphics[@]}" -serial mon:stdio \
+	-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56 \
+	-netdev "$network" -kernel "$kernel" -initrd "$ini" -append "$append" "$@"

@@ -108,6 +108,42 @@ in `amd64/lib`, the headers in `amd64/include`, and the compiled binaries in
 mismatches the guest's compiler and libraries. `boot/getbin` verifies the
 image against `boot/iso.pin`, so the pin and the tree must agree.
 
+## Diskless boot workflow and host u9fs
+
+`boot/qemu`, `boot/getbin`, `boot/mkdirs` and `boot/profile` adapt the diskless
+checkout boot of [rsc/plan9](https://github.com/rsc/plan9) at
+`13bd0c334646e584ddecc1b7b106c0183b164273` (`boot/qemu` there starts `u9fs`
+for a QEMU user-networking guest). `boot/LICENSE.rsc` preserves that tree's
+MIT notice and Plan 9 Foundation copyright. `paolomarrone/generated9`
+<https://github.com/paolomarrone/generated9> supplied the multiboot layout,
+the 32 KiB `u9fs` message size and the guest runtime layout.
+
+`boot/u9fs` vendors `sys/src/cmd/unix/u9fs` from that same revision with the
+`generated9` adaptations and a `.git` deny guard; `boot/u9fs/UPSTREAM.md`
+records the exact changes. The original Lucent permission notice is
+`boot/u9fs/LICENSE`:
+
+```text
+The authors of this software are Bob Flandrena, Ken Thompson,
+Rob Pike, and Russ Cox.
+
+		Copyright (c) 1992-2002 by Lucent Technologies.
+
+Permission to use, copy, modify, and distribute this software for any
+purpose without fee is hereby granted, provided that this entire notice
+is included in all copies of any software which is or includes a copy
+or modification of this software and in all copies of the supporting
+documentation for such software.
+
+THIS SOFTWARE IS BEING PROVIDED "AS IS", WITHOUT ANY EXPRESS OR IMPLIED
+WARRANTY.  IN PARTICULAR, NEITHER THE AUTHORS NOR LUCENT TECHNOLOGIES MAKE ANY
+REPRESENTATION OR WARRANTY OF ANY KIND CONCERNING THE MERCHANTABILITY
+OF THIS SOFTWARE OR ITS FITNESS FOR ANY PARTICULAR PURPOSE.
+```
+
+Bootstrap binaries extracted from the pinned image in `boot/iso.pin` are not
+committed; the image's own licenses apply.
+
 ## Copyright and licensing
 
 9front is distributed under the MIT license. The authoritative statement is

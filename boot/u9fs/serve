@@ -1,0 +1,12 @@
+#!/bin/sh
+# One u9fs per guest connection; QEMU attaches it to 10.0.2.1:564 and joins
+# its stdin/stdout to the 9P stream, so the host opens no listening port.
+# P9CRAFT_ROOT is the tree to export (default: this checkout) and
+# P9CRAFT_LOG the server log (default: $root/boot/cache/u9fs.log).
+set -eu
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=${P9CRAFT_ROOT:-$(dirname -- "$(dirname -- "$here")")}
+log=${P9CRAFT_LOG:-$root/boot/cache/u9fs.log}
+mkdir -p -- "$(dirname -- "$log")"
+# 32 KiB messages carry a whole directory read or file write per round trip.
+exec "$here/u9fs" -m 32792 -a none -u "$(id -un)" -l "$log" "$root"

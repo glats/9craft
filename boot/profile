@@ -1,0 +1,9 @@
+# Initial /usr/glenda/lib/profile.  boot/mkdirs copies this only when the
+# guest has no profile yet; edit usr/glenda/lib/profile to customize.
+if(~ $vgasize text none){
+	bind -a $home/bin/rc /bin
+	bind -a $home/bin/$cputype /bin
+	prompt=('term% ' '\t')
+	exec rc -i
+}
+if not . /sys/lib/dist/usr/glenda/lib/profile

@@ -24,11 +24,13 @@ Merge that pull request with a merge commit, after reviewing `boot/iso.pin`, and
 
 ## Tasks
 
-- [ ] T1 (S1,S2) — Workflow. Verify: a simulated old pin creates one issue, a second run does not duplicate it, the test issue is closed with a note.
+- [x] T1 (S1,S2) — Workflow. Verify: a simulated old pin creates one issue, a second run does not duplicate it, the test issue is closed with a note.
 - [x] T2 (S1,S3,S4) — `boot/sync`. Verify: a disposable clone anchored to the previous release reaches the pull request step with `--dry-run` and a passing `boot/check --full`; a conflict and a source mismatch stop it.
-- [ ] T3 (S5) — Repository merge settings.
+- [x] T3 (S5) — Repository merge settings.
 
 ## Log
 
 - L1 (2026-12-26, T2): In a disposable clone pinned to release 11554 (tree at upstream `b14ee58b`, count 11544, plus this fork's files), `./boot/sync --dry-run` matched `602faae9a` (9097 identical, 0 differing, 149 image-only, 23 checkout-only), merged it, installed the runtime, passed `boot/check --full` in 237.0s and printed the pull request. With a conflicting local edit it stopped at the merge (exit 1) and refused to reuse the kept clone (exit 2). An altered image blob stopped the commit match. The clone was deleted.
 - L2 (2026-12-26, unverified): the push and `gh pr create` step has not run; the first real release will exercise it. A checksum mismatch path was not forced. GitHub disables scheduled workflows in a public repository after 60 days without activity.
+- L3 (2026-12-26, T1): at `52052004b`, two dispatches with `simulate_release_id=11554` (runs 52026476040, 52026538913) left exactly one issue, #1; a dispatch without it (run 52026622436) reported `pinned 11952, latest 11952: nothing to do`. #1 was closed with a note. The cron trigger has not fired yet.
+- L4 (2026-12-26, T3): the repository now reports `allow_squash_merge=false`, `allow_rebase_merge=false`, `allow_merge_commit=true`.

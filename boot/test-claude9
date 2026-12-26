@@ -334,10 +334,12 @@ class Screen:
         print(f"  screenshot: {target}", flush=True)
 
 
-def turns(upstream, count, seconds=60):
+def turns(screen, upstream, count, seconds=60):
     deadline = time.monotonic() + seconds
     while len(upstream.seen) < count and time.monotonic() < deadline:
         time.sleep(0.2)
+    if len(upstream.seen) < count:
+        screen.shot(CACHE / "shots/claude9-failed.png")
     check(f"rio: request {count} arrived", len(upstream.seen) >= count,
           str(len(upstream.seen)))
     time.sleep(4)
@@ -354,34 +356,44 @@ cd /usr/glenda/claude9 && mk claude9fs >/dev/null || exit build
 bind -a /usr/glenda/claude9 /bin
 OPENAI_API_KEY=guest-canary
 cd {FIXTURE}
+bind -a '#t' /dev
+echo AGENT-READY >/dev/eia0
 claudetalk -P openai -M {MODEL} -b {ENDPOINT} -w {FIXTURE}
 """)
-    (demo / "go").chmod(0o755)
+    (demo / "riostart").write_text(
+        "#!/bin/rc\nwindow -scroll -r 0 0 1280 800 /usr/glenda/go\n")
+    for script in ("go", "riostart"):
+        (demo / script).chmod(0o755)
     shots = CACHE / "shots"
     shots.mkdir(parents=True, exist_ok=True)
     stages = [f"{path}@{PIN}=usr/glenda/claude9",
               f"{fixture(Path(scratch) / 'demo', listeners.ports['loopback'])}"
-              "=usr/glenda/fixture", f"{demo}/go=usr/glenda/go"]
+              "=usr/glenda/fixture", f"{demo}/go=usr/glenda/go",
+              f"{demo}/riostart=usr/glenda/bin/rc/riostart"]
     argv, key = command(upstream, stages, host_canary, "--vga", "--display", "none")
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                    pass_fds=(key,))
         os.close(key)
         try:
-            time.sleep(20)
+            deadline = time.monotonic() + 120
+            while b"AGENT-READY" not in os.pread(log.fileno(), 1 << 20, 0) \
+                    and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
             screen = Screen(process, scratch)
-            screen.type("window -scroll -r 0 0 1280 800 /usr/glenda/go\n")
-            time.sleep(15)
+            check("rio: the agent window started",
+                  b"AGENT-READY" in os.pread(log.fileno(), 1 << 20, 0),
+                  os.pread(log.fileno(), 4000, 0).decode(errors="replace"))
             screen.type("EDIT\n")
             screen.key("ctrl-d")
-            turns(upstream, 3)
+            turns(screen, upstream, 3)
             screen.shot(shots / "claude9-edit.png")
             screen.type("SUSPECT\n")
             screen.key("ctrl-d")
-            turns(upstream, 4)
+            turns(screen, upstream, 4)
             screen.shot(shots / "claude9-approval.png")
             screen.type("n\n")
-            turns(upstream, 5)
+            turns(screen, upstream, 5)
             screen.shot(shots / "claude9-refused.png")
             screen.monitor("quit")
             process.wait(30)

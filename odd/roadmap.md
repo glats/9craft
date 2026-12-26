@@ -35,6 +35,18 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
   6. Early minimal root `AGENTS.md` (shipped right after `boot/exec`), later completed with `sys/src/9/AGENTS.md`, `sys/src/cmd/AGENTS.md`, and an accumulating `wiki/` (`SCHEMA.md`, `index.md`, `concepts/`, `log.md`).
 - Acceptance: `./boot/check --full` passes on the clean base and fails with actionable messages on deliberate violations of each rule; a fresh zero-context agent session in `~/Project/9craft` completes three tasks (new Plan 9 C utility + `mkfile`, new `rc` script, and modifying an existing upstream 9front utility) passing `./boot/check` and `./boot/exec` with zero Unixisms or manual fixes.
 
+### Delivery 0.5 — Upstream release sync
+
+- Status: named, unexpanded until Delivery 0 is accepted.
+- Dependencies: Delivery 0 (needs `./boot/check`).
+- Deliverables:
+  1. Weekly GitHub Action on `glats/9craft` comparing the latest official 9front release with the `release_id` recorded in `boot/iso.pin`, opening a single issue when a newer one appears (updating an open sync issue instead of filing duplicates).
+  2. `boot/sync`, run on `rog`: fetch and verify the new ISO against its published checksum, find the upstream commit whose `/sys/src` matches it and verify that correspondence, merge that commit on a branch, update `boot/iso.pin` and `CREDITS.md`, run `./boot/check --full`, and open a PR for user review. It never auto-merges; a conflict stops the run for a human or agent to resolve.
+  3. Merge-only intake: sync PRs reach `main` with a merge commit because a squash or rebase would break the upstream ancestry. Squash and rebase merging stay disabled on the GitHub repository.
+- Urgent single upstream fixes may still be brought in by hand and tested with the same loop.
+- `boot/sync` edits `boot/iso.pin` and the tree behind protected gates, so the sync PR needs the user to move `gate-approved` after review, and `./boot/check` fails loudly until then.
+- Acceptance: a simulated older pin in `boot/iso.pin` produces the tracking issue, and `boot/sync` produces a PR that passes `./boot/check --full` before user review.
+
 ### Delivery 1A (Stage 2A) — Shortest Path to a Native Plan 9 Agent (`rog`)
 
 - Status: named, unexpanded until Delivery 0 is accepted.

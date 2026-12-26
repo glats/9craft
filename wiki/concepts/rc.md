@@ -32,6 +32,17 @@ a backslash continuation is a syntax error to `rc file` but parses fine when
 wrapped, because rc reads the next `}` as the missing word. No wrapper can see
 it; `tools/p9lint`'s `rc-dangling` rule does, on the last line.
 
+## What decides a file is rc
+
+The `#!/bin/rc` first line, wherever the file lives — not the directory. A
+script under `acme/bin` or `lib/ktrans` is rc because of its shebang, so it is
+both linted and parsed by real rc(1). Two files break the rule on purpose:
+`lib/oui` and `lib/pci` carry a shebang as an updater head over a database, and
+linting their bodies as shell would report tens of thousands of data lines.
+A `#!/bin/sh` script is still reported (`rc-shebang`): the tree wants rc. An
+executable rc file with no shebang and no `*.rc` suffix is only found when
+something `$`-sources it, so give a standalone script a shebang.
+
 ## Reading a script
 
 `sys/src/cmd/rc/lex.c` is the lexer: `wordchr` shows which bytes break a word,

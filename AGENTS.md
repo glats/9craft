@@ -106,6 +106,13 @@ wrote, on an rc script real rc(1) cannot parse, on a broken `mk` in a directory
 you touched, and on `./boot/test`, the diskless loop itself. Untracked files
 count, whole-file, so leaving work unstaged does not skip it.
 
+A first line of `#!/bin/rc` makes a file an rc script wherever it lives, so a
+script under `acme/bin` is linted and parsed as rc like one in `rc/bin`. The
+two exceptions are `lib/oui` and `lib/pci`, where that line heads an updater
+over a plain-text database. A file ignored by both `.gitignore` and Git's
+index is still invisible: `/usr/glenda/` is seeded guest state, so anything you
+leave there is unchecked, and a script you mean to keep belongs in `rc/bin`.
+
 It first checks the tag **`gate-approved`**, which only the user creates or
 moves: it records which version of the checks were reviewed. A missing tag
 refuses to run (exit 2), and any diff from the tagged version of the protected

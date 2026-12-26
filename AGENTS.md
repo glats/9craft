@@ -1,0 +1,97 @@
+# AGENTS.md — 9craft
+
+A personal fork of 9front (Plan 9) tracking `git://git.9front.org/plan9front/9front`.
+**This is not Unix.** No POSIX, no FHS (`/etc`, `/var`, `/home`, `/usr/local`),
+no bash, no shared libraries, no symlinks, no `su`/`sudo`, no `setuid` bit.
+Native builds use `mk`, not `make`. Unix habits produce code that builds and
+does nothing here.
+
+The checkout root *is* the Plan 9 root: guest path `/sys/man` is `sys/man` here.
+
+## Lookup rule
+
+Before using a 9front command, function, format or option you have not verified
+in this session:
+
+1. Find the page: `grep walk sys/man/INDEX` — one line per page,
+   `name(section): description`. Leave it unanchored: an alias such as `mv`
+   only shows up inside the line of its page, `cp(1)`.
+2. Read that page: `sys/man/1/walk` is troff but readable as text. The host
+   `man` is GNU and will not find these; the guest renders them with
+   `man walk`, and only by page name — `man mv` fails.
+3. Only then the source. The page's `SOURCE` section names the file, e.g.
+   walk(1) → `/sys/src/cmd/walk.c`.
+
+`sys/man/INDEX` comes from the NAME sections via `tools/manindex`; never edit
+it. A command absent from the index has no page, so read `sys/src` directly.
+
+## Directory map
+
+| path | contents |
+| --- | --- |
+| `/sys/src/9/pc64` | kernel for this machine; `mk` builds `9pc64` |
+| `/sys/src/9/port` | machine-independent kernel |
+| `/sys/src/cmd` | sources of `/bin` commands |
+| `/sys/src/libc`, `/sys/include` | libc source, machine-independent headers |
+| `/amd64/include` | machine headers (`u.h`) |
+| `/sys/man` | manual; `/sys/man/INDEX` is the generated index |
+| `/amd64/bin`, `/amd64/lib` | this architecture's binaries and `.a` archives |
+| `/rc/bin` | `rc` scripts that appear in `/bin` |
+| `/bin` | union of `/amd64/bin`, `/rc/bin`, `$home/bin/amd64`, `$home/bin/rc` |
+| `/lib` | data; `/lib/ndb` network database, `/lib/namespace` name space |
+| `/usr/glenda` | home, `$home`; `/tmp` is bound to `$home/tmp` |
+| `/adm` | administration; only `/adm/timezone` here |
+| `/dev`, `/env`, `/fd`, `/proc`, `/net`, `/srv` | kernel device trees |
+| `/boot`, `/tools` | this fork's VM harness and dev tools, not upstream's boot(8) |
+| `/odd` | this fork's plan and tasks |
+
+## Unix to 9front
+
+| Unix | here |
+| --- | --- |
+| `find` | `walk` (walk(1)); `walk -f DIR \| xargs grep PAT` |
+| `grep -r` | absent; `grep` on a directory fails. `g -n PAT DIR` (`/rc/bin/g`) walks only source suffixes, so it misses man pages |
+| `head -3` | `sed 3q` or `sed -n '1,3p'` |
+| `sed -i` | absent; write a new file and `mv` it |
+| `df` | absent; `du -s` for usage (du(1)) |
+| `chown` | `chgrp -o` (chgrp(1)), only on a file server in bootstrap mode |
+| `ln -s` | no links; attach trees with `bind`/`mount` (bind(1)) |
+| `bash` | `rc` (rc(1)): `#!/bin/rc`, `if(~ $status '')`, `test -e` |
+| `$(cmd)`, `$?`, `export X` | `` `{cmd} ``, `$status`, `X=v` |
+| `2>&1` | `>[2=1]`; `>>` appends |
+| `$HOME`, `$USER` | `$home`, `$user` (`/dev/user` exists only in the guest) |
+| `/etc/hosts` | `/lib/ndb/local` (ndb(6)); site files in `/cfg/$sysname`, see namespace(4) |
+| `/var/log` | `/sys/log` |
+| `make`, `$@`, `$<` | `mk`, mkfile: `$target`, `$prereq` (mk(1)) |
+| `gcc -o x x.c` | `6c x.c && 6l -o x x.6`, or `mk` (2c(1), 2l(1)) |
+| `kill -9` | `echo kill > /proc/PID/note` (proc(3)); `kill`/`slay` print these. A note is a signal a program can catch or ignore, `echo kill > /proc/PID/ctl` is unconditional |
+| `.so`, `ld.so` | absent; programs link against `/amd64/lib/*.a` with `6l` |
+| `printf` | no command; C uses `print`/`fprint` (print(2)). The pANS stdio `printf` needs `<stdio.h>` and `-lstdio` (fprintf(2)); `echo` takes only `-n` |
+
+C: `#include <u.h>` then `<libc.h>`; `nil` not `NULL`; `print`, not `printf`;
+`exits(nil)`, not `exit(0)`. Style: style(6). `/sys/src/ape` and
+`/amd64/bin/ape` are POSIX emulation for imported programs, never for native code.
+
+## Running 9front code
+
+Every run is a headless QEMU guest whose root is this checkout over 9P, and
+takes about 30 seconds.
+
+	./boot/exec -- 'rc program'        # disposable copy of the tree
+	./boot/exec -- -                   # same, program on stdin
+	./boot/exec --write -- '...'       # the checkout itself, edits persist
+	./boot/qemu                        # interactive; quit with Ctrl-a x
+
+Exit status 0 is guest success, 1 guest failure, 2 harness failure. Feed the
+program on stdin with `-- -` whenever it contains `$`, so the host shell cannot
+expand it.
+
+`/boot` and `/tools` are read-only in the guest and `/.git` is hidden and
+denied, so Git history and host-executed scripts stay out of reach of guest code
+in both modes. Disposable mode discards guest writes; `--write` keeps them.
+
+To build one command inside the guest, give it a three-line mkfile:
+
+	</$objtype/mkfile
+	OFILES=x.$O
+	</sys/src/cmd/mkone

@@ -135,6 +135,40 @@ def main():
 
     after = sorted(p.name for p in runs.glob("run-*")) if runs.is_dir() else []
     check("run directories cleaned", after == before, f"{after} vs {before}")
+
+    # A tree --prepare hands out must not outlive its owner, even when the owner
+    # is killed outright: the default SIGTERM disposition never runs `finally`,
+    # so cleanup has to be reclaimable rather than merely attempted.  This is
+    # the leak S3 forbids, and the case the old harness hid by only ever
+    # checking the success path.
+    #   A: a live owner keeps its tree, and --drop removes it on request.
+    live = subprocess.run([str(EXEC), "--prepare"], capture_output=True, text=True)
+    check("--prepare hands out a tree and records its owner",
+          live.returncode == 0 and live.stdout.strip()
+          and (runs / f"{Path(live.stdout.strip()).name.split('-', 1)[1]}.owner").is_file())
+    live_tree = Path(live.stdout.strip())
+    subprocess.run([str(EXEC), "--", "echo keep\n"], capture_output=True)
+    check("a live owner's prepared tree survives another run", live_tree.exists())
+    dropped = subprocess.run([str(EXEC), "--drop", str(live_tree)], capture_output=True)
+    check("--drop removes the tree and its owner record",
+          dropped.returncode == 0 and not live_tree.exists())
+    check("--drop refuses a path outside the run directory",
+          subprocess.run([str(EXEC), "--drop", str(CHECKOUT)],
+                         capture_output=True).returncode != 0)
+    #   B: an owner killed between --prepare and its own cleanup leaves debris
+    #      that the next run reclaims, without waiting for the 12-hour backstop.
+    orphan = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess,sys;"
+         "print(subprocess.run([sys.argv[1],'--prepare'],capture_output=True,text=True).stdout.strip(),flush=True);"
+         "import time;time.sleep(600)", str(EXEC)],
+        stdout=subprocess.PIPE, text=True)
+    orphan_tree = Path(orphan.stdout.readline().strip())
+    orphan.kill(), orphan.wait()
+    check("a killed owner leaves its tree behind", orphan_tree.exists(), orphan_tree.name)
+    subprocess.run([str(EXEC), "--", "echo reclaim\n"], capture_output=True)
+    check("the next run reclaims a dead owner's tree", not orphan_tree.exists(),
+          orphan_tree.name)
     def orphans():
         seen = subprocess.run(["pgrep", "-af", "qemu-system-x86_64|u9fs"],
                               capture_output=True, text=True).stdout

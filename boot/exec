@@ -4,6 +4,7 @@
 Usage: boot/exec [--write] [--tcg] [--timeout seconds] -- '<rc>'
        boot/exec ... -- -        # read the program from standard input
        boot/exec --prepare       # print, keep and leave a disposable tree
+       boot/exec --drop dir      # remove a prepared tree and its owner record
        boot/exec --root dir [--kernel file] ... -- '<rc>'
 
 By default the guest is served a disposable reflink copy of this checkout on
@@ -80,6 +81,40 @@ def copy_tree(destination):
             pass
 
 
+def owner_record(nonce):
+    return RUNS / f"{nonce}.owner"
+
+
+def write_owner(nonce, pid):
+    """Record which process owns a prepared tree, so a later run can reclaim it.
+
+    --prepare cannot hold a lock: it exits as soon as it prints the path.  Its
+    parent is the caller that will serve and then remove the tree, so the
+    parent's pid is the ownership record.  A caller killed between the two
+    leaves the tree behind, and this is what lets purge_stale see that nobody
+    owns it instead of waiting out the 12-hour fallback.
+    """
+    owner_record(nonce).write_text(f"{pid}\n")
+
+
+def owner_alive(path):
+    try:
+        pid = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    # 1 is init: a caller killed during --prepare reparents it there, so the
+    # record then names no owner at all rather than a process that "is alive".
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def drop(path, tries=100):
     """Remove a tree a live u9fs may still be letting go of."""
     for attempt in range(tries):
@@ -114,12 +149,22 @@ def purge_stale():
                 leftover.unlink(missing_ok=True)
         finally:
             os.close(fd)
-    for tree in RUNS.glob("prep-*"):
+    # A prepared tree belongs to the process that asked for it.  Once that
+    # process is gone the tree is debris, whether the caller exited cleanly,
+    # was killed, or crashed before its own cleanup; the age check stays as the
+    # backstop for a record that cannot be read.
+    for tree in list(RUNS.glob("prep-*")):
+        owner = owner_record(tree.name.split("-", 1)[1])
         try:
-            if time.time() - tree.stat().st_mtime > 12 * 3600:
-                drop(tree)
+            stale = (not owner_alive(owner) if owner.exists()
+                     else time.time() - tree.stat().st_mtime > 12 * 3600)
         except OSError:
             continue
+        if stale and drop(tree):
+            owner.unlink(missing_ok=True)
+    for owner in RUNS.glob("*.owner"):
+        if not (RUNS / f"prep-{owner.stem}").exists() and not owner_alive(owner):
+            owner.unlink(missing_ok=True)
 
 
 def reserved(nonce):
@@ -278,18 +323,20 @@ def run(root, log, program, timeout, tcg, kernel=None):
     return status
 
 
-def claim(prefix="run", keep_lock=True):
+def claim(prefix="run", keep_lock=True, nonce=None):
     """Reserve a disposable same-filesystem run directory; return it and lock.
 
     A handed-out tree (--prepare) carries the "prep-" prefix, which
-    purge_stale never touches, so a concurrent run cannot delete it.
+    purge_stale never touches while its owner lives, so a concurrent run
+    cannot delete it.
     """
     purge_stale()
     if device(CHECKOUT) != device(RUNS):
         fail(f"run directory {RUNS} is not on the checkout's filesystem")
     if not reflink_supported(RUNS):
         fail(f"{RUNS} does not support reflink copies")
-    nonce = secrets.token_hex(16)
+    if nonce is None:
+        nonce = secrets.token_hex(16)
     run_dir = RUNS / f"{prefix}-{nonce}"
     try:
         run_dir.mkdir()
@@ -321,15 +368,19 @@ def main():
     parser.add_argument("--kernel", help="boot this kernel file instead of amd64/9pc64")
     parser.add_argument("--prepare", action="store_true",
                         help="print a prepared disposable tree and keep it")
+    parser.add_argument("--drop", metavar="dir",
+                        help="remove a tree --prepare handed out, and its owner record")
     parser.add_argument("--tcg", action="store_true", help="run without KVM")
     parser.add_argument("--timeout", type=float, default=300,
                         help="seconds for the whole run (default 300)")
     parser.add_argument("script", nargs="?",
                         help="rc program; '-' reads standard input")
     args = parser.parse_args()
-    if args.prepare and (args.script is not None or args.root):
-        parser.error("--prepare takes neither an rc program nor --root")
-    if not args.prepare:
+    if args.prepare and (args.script is not None or args.root or args.drop):
+        parser.error("--prepare takes neither an rc program nor --root nor --drop")
+    if args.drop and args.script is not None:
+        parser.error("--drop runs no rc program; drop the script argument")
+    if not args.prepare and not args.drop:
         if args.script is None:
             parser.error("missing rc program; pass it after --")
         program = sys.stdin.read() if args.script == "-" else args.script
@@ -358,8 +409,23 @@ def main():
             fail(f"{root} is not a prepared tree; run boot/exec --prepare")
         return run(root, LOGS / f"{nonce}.log", program, args.timeout,
                    args.tcg, kernel)
+    if args.drop:
+        root = Path(args.drop).resolve()
+        if root.parent != RUNS.resolve() or not root.name.startswith("prep-"):
+            fail(f"{root} is not a prepared tree in {RUNS}")
+        # The owner record outlives a failed removal on purpose: it is the only
+        # thing that lets a later run reclaim the tree, so dropping it here
+        # would strand the debris.
+        if not drop(root):
+            return 1
+        owner_record(root.name.split("-", 1)[1]).unlink(missing_ok=True)
+        return 0
     if args.prepare:
-        run_dir, _, _ = claim("prep", keep_lock=False)
+        # Record the owner before the slow copy, so a kill while it is still
+        # running also leaves something a later run can reclaim.
+        nonce = secrets.token_hex(16)
+        write_owner(nonce, os.getppid())
+        run_dir, _, _ = claim("prep", keep_lock=False, nonce=nonce)
         print(run_dir)
         return 0
     run_dir, lock, nonce = claim()

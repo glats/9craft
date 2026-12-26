@@ -27,6 +27,7 @@ Exit status: 0 pass, 1 a check failed, 2 cannot run.
 import argparse
 import hashlib
 import os
+import signal
 import re
 import shutil
 import subprocess
@@ -468,7 +469,7 @@ def stage_guest(root, change, dirs, rcs):
     """
     tmp = root / GUEST
     if tmp.exists():
-        shutil.rmtree(tmp)
+        shutil.rmtree(tmp, ignore_errors=True)
     (tmp / "rc").mkdir(parents=True)
     (tmp / "list").write_text("".join(f"rc/{i:05d}.rc\n" for i in range(len(rcs))))
     for index, rel in enumerate(rcs):
@@ -511,20 +512,49 @@ def preflight():
 def guest_check(change, dirs, rcs, tcg, timeout):
     """Parse the touched rc scripts and build the touched C directories."""
     exec_py = CHECKOUT / "boot/exec"
-    prepared = subprocess.run([str(exec_py), "--prepare"], capture_output=True, text=True)
-    if prepared.returncode != 0:
-        fail("boot/exec --prepare failed:\n" + prepared.stdout + prepared.stderr)
-    root = Path(prepared.stdout.strip())
+    root, prepare, child, done = None, None, None, None
     try:
+        # start_new_session on both children so a signal to this process can
+        # kill the whole work, not just this one: a killed boot/check otherwise
+        # orphans the --prepare child, which keeps copying and holds the tree.
+        prepare = subprocess.Popen([str(exec_py), "--prepare"],
+                                   stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        prepared_out, prepared_err = prepare.communicate()
+        if prepare.returncode != 0:
+            fail("boot/exec --prepare failed:\n" + prepared_out + prepared_err)
+        root = Path(prepared_out.strip())
         _, steps = stage_guest(root, change, dirs, rcs)
         program = RC_DRIVER.replace("@GUEST@", GUEST).replace("@STEPS@", steps)
         argv = [str(exec_py), "--root", str(root), "--timeout", str(timeout)]
         if tcg:
             argv.append("--tcg")
         argv += ["--", "-"]
-        done = subprocess.run(argv, input=program, capture_output=True, text=True)
+        # A Popen, not subprocess.run: subprocess.run waits for the child, so a
+        # SIGTERM to this process unwinds into the `finally` while the guest is
+        # still serving the tree, and the removal below cannot win.  Popen plus
+        # the kill in `finally` means the guest is gone before --drop runs.
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, start_new_session=True)
+        out, _ = child.communicate(program)
+        done = subprocess.CompletedProcess(argv, child.returncode, out, "")
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        for proc in (prepare, child):
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+        # One plain rmtree loses the race with a u9fs that is still releasing
+        # the tree, and ignore_errors then hides the debris.  boot/exec --drop
+        # retries, so a passing run leaves nothing behind.
+        if root is not None:
+            subprocess.run([str(exec_py), "--drop", str(root)], capture_output=True)
+    if done is None:
+        raise
     if done.returncode == 2:
         fail("the guest did not run:\n" + done.stdout + done.stderr)
     return done.returncode, done.stdout, [rel for rel in rcs]
@@ -674,7 +704,16 @@ def main():
     return 0
 
 
+def stop(signum, frame):
+    # Turn SIGTERM/SIGHUP into an exception so a `finally` can remove the
+    # prepared tree.  The default disposition kills the process outright and
+    # the tree would stay until the next run's purge reclaimed it.
+    raise SystemExit(2)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     try:
         sys.exit(main())
     except KeyboardInterrupt:

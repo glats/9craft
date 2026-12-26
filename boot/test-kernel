@@ -11,7 +11,7 @@ running.
 Usage: boot/test-kernel [--tcg] [--timeout seconds]
 """
 import argparse
-import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -88,10 +88,22 @@ def main():
               bool(stamp) and today in stamp[0],
               f"/dev/null {stamp} vs build date {today}")
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        subprocess.run([str(EXEC), "--drop", str(root)], capture_output=True)
     check("the prepared tree is gone", not root.exists())
     print(f"boot/test-kernel {time.monotonic() - started:.1f}s")
 
 
+def stop(signum, frame):
+    # Turn SIGTERM/SIGHUP into an exception so `finally` removes the prepared
+    # tree.  The default disposition kills the process outright, `finally` and
+    # its rmtree never run, and the tree stays until something reclaims it.
+    raise SystemExit(2)
+
+
 if __name__ == "__main__":
-    main()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(2)

@@ -1,0 +1,18 @@
+9craft is a fork of 9front, which is distributed under the MIT license.
+This file points at the authoritative licence texts; it grants nothing on its
+own and replaces nothing.
+
+    lib/legal/NOTICE         scope of the licence, and the exceptions
+    lib/legal/mit            MIT licence text, copyright Plan 9 Foundation
+                             and the 9front authors
+    lib/legal/gpl            GNU GPL version 2 (Ghostscript fonts)
+    lib/legal/afpl           Aladdin Free Public License (Ghostscript)
+    lib/legal/ofl            SIL Open Font License (Source, Terminus)
+    lib/legal/contributing   terms for submitted code
+
+Bundled third-party code carries its own COPYING, COPYRIGHT, LICENSE or
+NOTICE file next to it, and those files govern those directories.
+
+Changes made by this fork are offered under the same MIT terms, as stated in
+lib/legal/NOTICE, unless a file says otherwise. See CREDITS.md for the exact
+upstream commit, the release image, and the merge policy.

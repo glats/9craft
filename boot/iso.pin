@@ -1,0 +1,32 @@
+# Bootstrap image for 9craft, and the upstream commit it corresponds to.
+# One "key<TAB>value" pair per line; '#' starts a comment and blank lines are
+# ignored.  Values never contain blanks.  boot/getbin reads this file and
+# verifies the archive before extracting anything.
+
+# Release identity as published by 9front.
+release	THIS WAS SUPPOSED TO BE FUN
+release_id	11952
+release_date	2026-08-02
+arch	amd64
+
+# The compressed archive, served by 9front.org.  sha256_gz is published on the
+# 9front release page and is the checksum boot/getbin verifies.
+url	http://9front.org/iso/9front-11952.amd64.iso.gz
+sha256_gz	59ba79f1304f02c1aae573b337fa2569fc78027ce8e4c2056c4117e971025b91
+size_gz	250764788
+
+# The uncompressed image.  9front publishes no checksum for the raw .iso; this
+# value was computed locally from the verified archive, so it is
+# trust-on-first-use for anything that fetches the .iso directly.  Fetch the
+# .gz and let the verified decompression establish the .iso.
+iso	amd64/9front-11952.amd64.iso
+sha256_iso	ee90b5e8a8d6b4ee8ad950322f91e338f698dae18c7f5e5800a650bbfa173fd9
+size_iso	504643584
+
+# Upstream repository and the commit whose /sys/src matches this image.
+# release_id equals `git rev-list --count` at that commit.
+upstream_url	git://git.9front.org/plan9front/9front
+upstream_branch	front
+commit	602faae9a52f342a40b086d10b23c71c82dd52d7
+commit_date	2026-07-29T17:51:08Z
+commit_subject	git/commit: fix typo in git/commit -p

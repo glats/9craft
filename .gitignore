@@ -1,0 +1,64 @@
+# 9craft additions.  Upstream 9front ships no root .gitignore; this file only
+# covers artifacts that a build or a guest run creates in the working tree.
+# Patterns are kept narrow so that no upstream-tracked file is masked;
+# `git ls-files -ci --exclude-standard` must stay empty.
+
+# Ken compiler and loader output (see /sys/src/mkfile and mkone).
+# Restricting the object-file rules to sys/src avoids the tracked data files
+# that also end in .5/.6/.7/.8 (fonts under lib/, awk test fixtures), and the
+# ten awk fixtures that do live under sys/src are re-included explicitly.
+sys/src/**/*.5
+sys/src/**/*.6
+sys/src/**/*.7
+sys/src/**/*.8
+!sys/src/cmd/awk/test/expected.p.5
+!sys/src/cmd/awk/test/expected.p.6
+!sys/src/cmd/awk/test/expected.p.7
+!sys/src/cmd/awk/test/expected.p.8
+!sys/src/cmd/awk/test/expected.t.6
+!sys/src/cmd/awk/test/p.5
+!sys/src/cmd/awk/test/p.6
+!sys/src/cmd/awk/test/p.7
+!sys/src/cmd/awk/test/p.8
+!sys/src/cmd/awk/test/t.6
+
+# Generated compiler tables and parsers.
+sys/src/cmd/*/y.tab.c
+sys/src/cmd/*/y.tab.h
+sys/src/cmd/*/awkgram.c
+sys/src/cmd/*/proctab.c
+sys/src/cmd/*/lex.yy.c
+sys/src/cmd/*/y.debug
+sys/src/cmd/*/y.output
+
+# Bootstrap binaries and libraries extracted from the pinned ISO.
+/386/9pc
+/386/9bootfat
+/386/9bootiso
+/386/9boothyb
+/386/mbr
+/386/bin/
+/386/lib/
+/amd64/9pc64
+/amd64/init
+/amd64/bin/
+/amd64/lib/
+/acme/bin/386/
+/acme/bin/amd64/
+
+# Kernel images and per-architecture build output.
+/sys/src/9/*/9*
+
+# Mutable guest state.  The guest runs as glenda and writes here.
+/usr/glenda/
+
+# Disposable run state and cached verification results from boot/.
+/.9craft-cache/
+/boot/.cache/
+
+# Logs (upstream tracks one) and patch/merge droppings.
+*.log
+!sys/src/cmd/gs/jpeg/change.log
+*.orig
+*.rej
+.DS_Store

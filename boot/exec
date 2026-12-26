@@ -3,10 +3,15 @@
 
 Usage: boot/exec [--write] [--tcg] [--timeout seconds] -- '<rc>'
        boot/exec ... -- -        # read the program from standard input
+       boot/exec --prepare       # print, keep and leave a disposable tree
+       boot/exec --root dir [--kernel file] ... -- '<rc>'
 
 By default the guest is served a disposable reflink copy of this checkout on
 the same filesystem, without .git; the copy is removed on every exit path.
 --write serves the checkout itself, where u9fs still hides and denies .git.
+--prepare hands out the copy instead of booting it, so a later --root boots
+the same tree again (boot/test-kernel builds the kernel in one guest and boots
+it in another); the caller removes it.  --kernel boots another kernel file.
 
 Exit status: 0 guest success, 1 guest failure, 2 usage, transport, timeout or
 a missing status marker.
@@ -22,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parent.parent
@@ -62,10 +68,16 @@ def reflink_supported(directory):
 
 def copy_tree(destination):
     """Clone the checkout without .git, keeping the ignored runtime binaries."""
-    for entry in sorted(CHECKOUT.iterdir()):
-        if entry.name != ".git":
-            subprocess.run(["cp", "-a", "--reflink=always", "--", str(entry),
-                            str(destination)], check=True)
+    entries = [entry for entry in sorted(CHECKOUT.iterdir())
+               if entry.name != ".git"]
+
+    def clone(entry):
+        subprocess.run(["cp", "-a", "--reflink=always", "--", str(entry),
+                        str(destination)], check=True)
+
+    with ThreadPoolExecutor(min(6, len(entries))) as pool:
+        for _ in pool.map(clone, entries):
+            pass
 
 
 def drop(path, tries=100):
@@ -102,6 +114,12 @@ def purge_stale():
                 leftover.unlink(missing_ok=True)
         finally:
             os.close(fd)
+    for tree in RUNS.glob("prep-*"):
+        try:
+            if time.time() - tree.stat().st_mtime > 12 * 3600:
+                drop(tree)
+        except OSError:
+            continue
 
 
 def reserved(nonce):
@@ -113,9 +131,10 @@ def reserved(nonce):
     return fd
 
 
-def qemu_argv(root, tcg):
-    kernel = root / "amd64/9pc64"
+def qemu_argv(root, tcg, kernel=None):
     ini = root / "boot/plan9.ini"
+    if kernel is None:
+        kernel = root / "amd64/9pc64"
     for needed in (kernel, ini, root / "amd64/bin/rc"):
         if not needed.exists():
             fail(f"missing {needed}; run boot/getbin")
@@ -146,37 +165,29 @@ def runner(nonce, stem):
             "\techo $nonce^'-fail' >/dev/cons\n")
 
 
-def gone(group):
+def gone(process):
+    """The group is gone once its leader is reaped and no member answers."""
+    process.poll()
     try:
-        os.killpg(group, 0)
+        os.killpg(process.pid, 0)
     except ProcessLookupError:
         return True
     return False
 
 
 def reap(process):
-    """Quit the guest, then hold SIGTERM and SIGKILL over its whole group."""
+    """Hold SIGTERM and SIGKILL over the whole group until nothing is left."""
     group = process.pid
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if process.poll() is None:
-        try:
-            process.stdin.write(b"\x01x")
-            process.stdin.flush()
-        except (BrokenPipeError, ValueError, OSError):
-            pass
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(group, sig)
+        except ProcessLookupError:
+            break
         deadline = time.monotonic() + 5
-        while not gone(group) and time.monotonic() < deadline:
-            try:
-                os.killpg(group, sig)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        if gone(group):
+        while not gone(process) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if gone(process):
             break
     try:
         process.wait(timeout=5)
@@ -185,7 +196,7 @@ def reap(process):
     process.stdout.close()
 
 
-def run(root, log, program, timeout, tcg):
+def run(root, log, program, timeout, tcg, kernel=None):
     """Boot the guest, feed the program on its console, report the marker."""
     nonce = secrets.token_hex(16)
     stem = "e" + nonce[:8]
@@ -201,7 +212,8 @@ def run(root, log, program, timeout, tcg):
     status = 2
     try:
         try:
-            process = subprocess.Popen(qemu_argv(root, tcg), cwd=str(CHECKOUT),
+            process = subprocess.Popen(qemu_argv(root, tcg, kernel),
+                                       cwd=str(CHECKOUT),
                                        env=env, stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT,
@@ -266,27 +278,70 @@ def run(root, log, program, timeout, tcg):
     return status
 
 
+def claim(prefix="run", keep_lock=True):
+    """Reserve a disposable same-filesystem run directory; return it and lock.
+
+    A handed-out tree (--prepare) carries the "prep-" prefix, which
+    purge_stale never touches, so a concurrent run cannot delete it.
+    """
+    purge_stale()
+    if device(CHECKOUT) != device(RUNS):
+        fail(f"run directory {RUNS} is not on the checkout's filesystem")
+    if not reflink_supported(RUNS):
+        fail(f"{RUNS} does not support reflink copies")
+    nonce = secrets.token_hex(16)
+    run_dir = RUNS / f"{prefix}-{nonce}"
+    try:
+        run_dir.mkdir()
+        lock = reserved(nonce) if keep_lock else None
+    except OSError as error:
+        drop(run_dir)
+        fail(f"cannot create {run_dir}: {error}")
+    try:
+        copy_tree(run_dir)
+        subprocess.run([str(CHECKOUT / "boot/mkdirs"), str(run_dir)],
+                       check=True)
+    except BaseException:
+        drop(run_dir)
+        if lock is not None:
+            (RUNS / f"{nonce}.lock").unlink(missing_ok=True)
+            os.close(lock)
+        raise
+    return run_dir, lock, nonce
+
+
 def main():
     parser = argparse.ArgumentParser(
-        usage="%(prog)s [--write] [--tcg] [--timeout seconds] -- '<rc>'",
+        usage="%(prog)s [--write] [--root dir] [--kernel file] [--prepare]\n"
+              "       [--tcg] [--timeout seconds] -- '<rc>'",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--write", action="store_true",
                         help="serve the checkout instead of a disposable copy")
+    parser.add_argument("--root", help="serve this prepared tree instead of a copy")
+    parser.add_argument("--kernel", help="boot this kernel file instead of amd64/9pc64")
+    parser.add_argument("--prepare", action="store_true",
+                        help="print a prepared disposable tree and keep it")
     parser.add_argument("--tcg", action="store_true", help="run without KVM")
     parser.add_argument("--timeout", type=float, default=300,
                         help="seconds for the whole run (default 300)")
     parser.add_argument("script", nargs="?",
                         help="rc program; '-' reads standard input")
     args = parser.parse_args()
-    if args.script is None:
-        parser.error("missing rc program; pass it after --")
-    program = sys.stdin.read() if args.script == "-" else args.script
-    if not program.strip():
-        parser.error("empty rc program")
-    if not program.endswith("\n"):
-        program += "\n"
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
+    if args.prepare and (args.script is not None or args.root):
+        parser.error("--prepare takes neither an rc program nor --root")
+    if not args.prepare:
+        if args.script is None:
+            parser.error("missing rc program; pass it after --")
+        program = sys.stdin.read() if args.script == "-" else args.script
+        if not program.strip():
+            parser.error("empty rc program")
+        if not program.endswith("\n"):
+            program += "\n"
+        if args.timeout <= 0:
+            parser.error("--timeout must be positive")
+    kernel = Path(args.kernel).resolve() if args.kernel else None
+    if kernel is not None and not kernel.is_file():
+        fail(f"no kernel at {kernel}")
 
     try:
         RUNS.mkdir(parents=True, exist_ok=True)
@@ -296,25 +351,21 @@ def main():
     nonce = secrets.token_hex(16)
     if args.write:
         return run(CHECKOUT, LOGS / f"{nonce}.log", program, args.timeout,
-                   args.tcg)
-    purge_stale()
-    if device(CHECKOUT) != device(RUNS):
-        fail(f"run directory {RUNS} is not on the checkout's filesystem")
-    if not reflink_supported(RUNS):
-        fail(f"{RUNS} does not support reflink copies")
-    run_dir = RUNS / f"run-{nonce}"
+                   args.tcg, kernel)
+    if args.root:
+        root = Path(args.root).resolve()
+        if not (root / "usr/glenda/tmp").is_dir():
+            fail(f"{root} is not a prepared tree; run boot/exec --prepare")
+        return run(root, LOGS / f"{nonce}.log", program, args.timeout,
+                   args.tcg, kernel)
+    if args.prepare:
+        run_dir, _, _ = claim("prep", keep_lock=False)
+        print(run_dir)
+        return 0
+    run_dir, lock, nonce = claim()
     try:
-        run_dir.mkdir()
-        lock = reserved(nonce)
-    except OSError as error:
-        shutil.rmtree(run_dir, ignore_errors=True)
-        fail(f"cannot create {run_dir}: {error}")
-    try:
-        copy_tree(run_dir)
-        subprocess.run([str(CHECKOUT / "boot/mkdirs"), str(run_dir)],
-                       check=True)
         return run(run_dir, RUNS / f"{nonce}.log", program, args.timeout,
-                   args.tcg)
+                   args.tcg, kernel)
     finally:
         drop(run_dir)
         (RUNS / f"{nonce}.log").unlink(missing_ok=True)

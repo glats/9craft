@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Build this checkout's amd64 kernel in a guest and boot the result.
+
+Phase 1 prepares one disposable copy and builds /sys/src/9/pc64 inside a
+guest served that copy.  Phase 2 boots the new 9pc64 from -kernel on the same
+copy and runs a verified rc command.  The served tree keeps its bootstrapped
+amd64/9pc64, so the guest's /dev/null, whose mtime every 9front device reports
+as kerndate, is stamping the build date only if the built kernel is the one
+running.
+
+Usage: boot/test-kernel [--tcg] [--timeout seconds]
+"""
+import argparse
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+EXEC = CHECKOUT / "boot/exec"
+
+
+def exec_guest(program, *flags, timeout=300):
+    argv = [str(EXEC), *flags, "--timeout", str(timeout), "--", program]
+    started = time.monotonic()
+    done = subprocess.run(argv, capture_output=True, text=True)
+    return done.returncode, done.stdout + done.stderr, time.monotonic() - started
+
+
+def check(name, condition, detail=""):
+    if not condition:
+        raise SystemExit(f"boot/test-kernel: FAIL {name}: {detail}")
+    print(f"ok {name}" + (f" - {detail}" if detail else ""))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tcg", action="store_true", help="run without KVM")
+    parser.add_argument("--timeout", type=float, default=1800,
+                        help="seconds for the kernel build (default 1800)")
+    args = parser.parse_args()
+    flags = ["--tcg"] if args.tcg else []
+
+    started = time.monotonic()
+    root = Path(subprocess.run([str(EXEC), "--prepare"], check=True,
+                               capture_output=True, text=True).stdout.strip())
+    try:
+        stock = root / "amd64/9pc64"
+        stock_bytes = stock.read_bytes()
+        code, out, elapsed = exec_guest(
+            "cd /sys/src/9/pc64\n"
+            "rm -f 9pc64\n"
+            "mk >[2]/tmp/mk.err\n"
+            "st=$status\n"
+            "tail -20 /tmp/mk.err\n"
+            "if(! ~ $st ''){\n"
+            "\techo mk-failed $st\n"
+            "\texit 1\n"
+            "}\n"
+            "echo mk-status ok\n",
+            "--root", str(root), *flags, timeout=args.timeout)
+        check("kernel builds in the guest",
+              code == 0 and "mk-status ok" in out,
+              f"{elapsed:.1f}s {out[-600:]}")
+
+        built = root / "sys/src/9/pc64/9pc64"
+        check("the build produced 9pc64",
+              built.is_file() and built.stat().st_size > 1 << 20,
+              f"{built.stat().st_size if built.is_file() else 0} bytes")
+        check("the build differs from the bootstrapped kernel",
+              built.is_file() and built.read_bytes() != stock_bytes,
+              f"{built.stat().st_size if built.is_file() else 0} bytes")
+
+        code, out, elapsed = exec_guest(
+            "echo built-kernel\n"
+            "ls -l /dev/null\n"
+            "cat /dev/null\n"
+            "date\n",
+            "--root", str(root), "--kernel", str(built), *flags)
+        check("the built kernel boots", code == 0 and "built-kernel" in out,
+              f"{elapsed:.1f}s {out[-600:]}")
+
+        today = time.strftime("%b %e").replace("  ", " ")
+        stamp = [line for line in out.splitlines() if line.startswith("--")]
+        check("the running kernel is the built one",
+              bool(stamp) and today in stamp[0],
+              f"/dev/null {stamp} vs build date {today}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    check("the prepared tree is gone", not root.exists())
+    print(f"boot/test-kernel {time.monotonic() - started:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

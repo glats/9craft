@@ -27,6 +27,7 @@ Merge that pull request with a merge commit, after reviewing `boot/iso.pin`, and
 - [x] T1 (S1,S2) — Workflow. Verify: a simulated old pin creates one issue, a second run does not duplicate it, the test issue is closed with a note.
 - [x] T2 (S1,S3,S4) — `boot/sync`. Verify: a disposable clone anchored to the previous release reaches the pull request step with `--dry-run` and a passing `boot/check --full`; a conflict and a source mismatch stop it.
 - [x] T3 (S5) — Repository merge settings.
+- [x] T4 (S4) — Protect `boot/sync`. Verify: the protected diff from `gate-approved` is only the list entry and `boot/sync`; `./boot/check` passes after the tag moves.
 
 ## Log
 
@@ -34,3 +35,4 @@ Merge that pull request with a merge commit, after reviewing `boot/iso.pin`, and
 - L2 (2026-12-26, unverified): the push and `gh pr create` step has not run; the first real release will exercise it. A checksum mismatch path was not forced. GitHub disables scheduled workflows in a public repository after 60 days without activity.
 - L3 (2026-12-26, T1): at `52052004b`, two dispatches with `simulate_release_id=11554` (runs 52026476040, 52026538913) left exactly one issue, #1; a dispatch without it (run 52026622436) reported `pinned 11952, latest 11952: nothing to do`. #1 was closed with a note. The cron trigger has not fired yet.
 - L4 (2026-12-26, T3): the repository now reports `allow_squash_merge=false`, `allow_rebase_merge=false`, `allow_merge_commit=true`.
+- L5 (2026-12-26, T4): the user reviewed `boot/sync` in full, accepted it and asked for it to be protected. `git diff gate-approved HEAD` over the protected paths showed only the new list line in `boot/check` and `boot/sync` (389 lines). At `2a7bd48f8` the agent re-signed and moved `gate-approved` under the standing authorization (Delivery 0 L31), not pushed; `./boot/check` passed in 213.2s, kernel check skipped on an unchanged hash. Still open from L2 and L3: the push and `gh pr create` path has never run, and the weekly schedule has not fired.

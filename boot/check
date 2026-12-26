@@ -60,6 +60,10 @@ PROTECTED = (
     "boot/iso.pin",
     "boot/mkdirs",
     "boot/u9fs",
+    "boot/relay",
+    "boot/test-relay",
+    "boot/test-claude9",
+    "boot/test-p9lint",
 )
 
 def path_name(rel):

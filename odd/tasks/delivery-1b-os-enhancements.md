@@ -3,7 +3,7 @@
 Objective: take from `generated9` and the community only what fixes a demonstrated defect or gives a measured gain here, at a known merge cost. First slice: close two amd64 compiler miscompilations behind a gate that rebuilds the toolchain.
 Branch: not selected. Depends on accepted Delivery 0; independent of the parked 1A tasks.
 Check entry point: `./boot/check --full` as extended by T1.
-Status: planned only. No implementation, build, VM run or third-party code execution happened during research (2026-12-26).
+Status: decisions accepted 2026-12-26; T1–T4 in progress.
 
 ## Specs
 
@@ -76,6 +76,8 @@ Skip for now: 32 KiB/`QUICKACK` (done), `vmx` multicore and VirtIO GPU (high cos
 - [ ] T6 (only if D4 says yes) Depends: T1 — SMP wake: import `smpbench.c`, record the wired round trip, hand-port `727df540a`. Verify: before/after from the same guest parameters and `--full` passes; drop the patch if the gain does not reproduce.
 
 ## User decisions
+
+Accepted 2026-12-26, all recommended defaults (user: "recomendado"): D1 (a), D2 (a), D3 skip, D4 defer, D5 (a), D6 keep deferred. T5 and T6 are therefore not run.
 
 | # | Decision | Options | Recommended default |
 | --- | --- | --- | --- |

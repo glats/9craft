@@ -153,6 +153,13 @@ committed; the image's own licenses apply.
 missing, and `spill.c` adds the `cxshift` and `cxasshift` cases, because the
 imported shift cases pass with the stock compiler.
 
+The changes to `6c/{cgen.c,gc.h,peep.c,txt.c}` are the `sys/src/cmd/6c` end
+state of its commits `cd74e1b2c`, `ecb897675` and `ed2914c40`, unmodified. The
+handling of negated floating-point comparisons (the `BTRUE` flag) follows
+Richard Miller's `5c-nan-cmp` design, integrated into 9front by cinap_lenrek in
+commit `0d7e3fd4a27a8494d8e513b43cac12b7d9b9dea6`; that code stays under the
+upstream licenses.
+
 New generated9 contributions are MIT licensed; its notice:
 
 ```text

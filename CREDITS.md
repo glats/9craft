@@ -149,9 +149,9 @@ committed; the image's own licenses apply.
 
 `sys/src/cmd/6c/test` comes from
 [`paolomarrone/generated9`](https://github.com/paolomarrone/generated9) at
-`ed2914c408a9`. Local changes: the `mkfile` builds `../6.out` when it is
-missing, and `spill.c` adds the `cxshift` and `cxasshift` cases, because the
-imported shift cases pass with the stock compiler.
+`ed2914c40904c9424ee8dbcddbd67d7b88185ebe`. Local changes: the `mkfile` builds
+`../6.out` when it is missing, and `spill.c` adds cases for nested shifts and
+division that exercise CX and DX spills.
 
 The changes to `6c/{cgen.c,gc.h,peep.c,txt.c}` are the `sys/src/cmd/6c` end
 state of its commits `cd74e1b2c`, `ecb897675` and `ed2914c40`, unmodified. The

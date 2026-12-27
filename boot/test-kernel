@@ -11,6 +11,7 @@ running.
 Usage: boot/test-kernel [--tcg] [--timeout seconds]
 """
 import argparse
+import re
 import signal
 import subprocess
 import sys
@@ -50,8 +51,9 @@ def main():
         stock = root / "amd64/9pc64"
         stock_bytes = stock.read_bytes()
         code, out, elapsed = exec_guest(
-            "cd /sys/src/9/pc64\n"
-            "rm -f 9pc64\n"
+            "cd /sys/src/9/pc64 || exit kernel-directory\n"
+            "rm -f 9pc64 pc64.6 || exit kernel-clean\n"
+            "echo build-start `{date -n}\n"
             "mk >[2]/tmp/mk.err\n"
             "st=$status\n"
             "tail -20 /tmp/mk.err\n"
@@ -59,6 +61,7 @@ def main():
             "\techo mk-failed $st\n"
             "\texit 1\n"
             "}\n"
+            "echo build-finish `{date -n}\n"
             "echo mk-status ok\n",
             "--root", str(root), *flags, timeout=args.timeout)
         check("kernel builds in the guest",
@@ -73,20 +76,18 @@ def main():
               built.is_file() and built.read_bytes() != stock_bytes,
               f"{built.stat().st_size if built.is_file() else 0} bytes")
 
+        start = re.search(r"^build-start ([0-9]+)\s*$", out, re.M)
+        finish = re.search(r"^build-finish ([0-9]+)\s*$", out, re.M)
         code, out, elapsed = exec_guest(
-            "echo built-kernel\n"
-            "ls -l /dev/null\n"
-            "cat /dev/null\n"
-            "date\n",
+            "cat /dev/null && walk -e m /dev/null\n",
             "--root", str(root), "--kernel", str(built), *flags)
-        check("the built kernel boots", code == 0 and "built-kernel" in out,
-              f"{elapsed:.1f}s {out[-600:]}")
-
-        today = time.strftime("%b %e").replace("  ", " ")
-        stamp = [line for line in out.splitlines() if line.startswith("--")]
+        check("the built kernel boots", code == 0, f"{elapsed:.1f}s {out[-600:]}")
+        stamp = out.strip()
         check("the running kernel is the built one",
-              bool(stamp) and today in stamp[0],
-              f"/dev/null {stamp} vs build date {today}")
+              start and finish and re.fullmatch(r"[0-9]+", stamp)
+              and int(start[1]) <= int(stamp) <= int(finish[1]),
+              f"/dev/null {stamp!r} vs build interval "
+              f"{start[1] if start else '?'}–{finish[1] if finish else '?'}")
     finally:
         subprocess.run([str(EXEC), "--drop", str(root)], capture_output=True)
     check("the prepared tree is gone", not root.exists())

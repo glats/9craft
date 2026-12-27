@@ -47,6 +47,8 @@ TOOLCHAIN = (
     "sys/src/cmd/6c",
     "sys/src/cmd/6a",
     "sys/src/cmd/6l",
+    "sys/src/cmd/mkfile",
+    "sys/src/mkfile",
     "sys/src/libc",
     "sys/include",
     "amd64/include",
@@ -746,7 +748,7 @@ def main():
     preflight()
     if dirs or rcs:
         code, out, _ = guest_check(change, dirs, rcs, args.tcg, args.timeout)
-        if code == 1:
+        if code != 0:
             fail("the guest run did not finish:\n" + out[-4000:])
         report_guest(out, change, dirs, rcs)
     else:

@@ -16,6 +16,8 @@ static vlong mix(vlong x, long n, long d) { return x*1000 + n/d + n%d; }
 /* The outer shift count is still 64 bits wide in CX when the inner shift borrows it. */
 static vlong cxshift(vlong v, long n, long d, vlong y) { return y >> ((v*3 + (n << d)) >> 32); }
 static vlong cxasshift(vlong v, long n, long d, vlong y) { return y >> ((v*3 + (n <<= d)) >> 32); }
+static vlong dxdiv(vlong x, long n, long d) { return x*1000 / (vlong)(n/d); }
+static vlong dxasmod(vlong x, long n, long d) { return x*1000 / (vlong)(n%=d); }
 
 static void
 check(char *name, vlong (*f)(vlong, long, long), long n, long d, long answer)
@@ -54,6 +56,10 @@ main(void)
 		sysfatal("cxshift: lost the upper half of CX");
 	if(cxasshift(5LL<<32, 1, 2, 1LL<<40) != 1LL<<25)
 		sysfatal("cxasshift: lost the upper half of CX");
+	if(dxdiv(-1792688000LL, 123456, 1000) != -14574699186LL)
+		sysfatal("dxdiv: lost the upper half of DX");
+	if(dxasmod(-1792688000LL, 123456, 1000) != -3931333333LL)
+		sysfatal("dxasmod: lost the upper half of DX");
 	print("register spill checks passed\n");
 	exits(nil);
 }

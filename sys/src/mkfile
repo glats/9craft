@@ -77,11 +77,14 @@ kernels:V:
 		mk clean
 	}
 
-libs:V:
+libs freshlibs:V:
 	date
 	for (i in $LIBS) @{
 		cd $i
-		mk clean
+		if(~ $target freshlibs)
+			mk nuke
+		if not
+			mk clean
 		mk install
 		mk clean
 	}

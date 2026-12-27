@@ -5,12 +5,15 @@ In a disposable tree: cc, 6c, 6a and 6l are built, then the libraries, then the
 compiler again, so the installed one is compiled by the new compiler and linked
 with the new libraries.  boot/toolchain.c and the tests in
 sys/src/cmd/6c/test must pass.  Only then are amd64/bin/{6a,6c,6l} and
-amd64/lib/*.a copied into the checkout.  Other programs in amd64/bin stay as
-the pinned image built them.  boot/getbin restores the stock files.
+amd64/lib/*.a staged and published together in an atomic directory exchange.
+Other programs in amd64/bin stay as the pinned image built them.
+boot/getbin restores the stock files.
 
 Usage: boot/install-toolchain [--tcg] [--timeout seconds]
 """
 import argparse
+import ctypes
+import filecmp
 import importlib.machinery
 import importlib.util
 import os
@@ -18,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -35,22 +39,53 @@ def load(name):
 toolchain = load("test-toolchain")
 
 
+def exchange_dirs(staged, installed):
+    at_fdcwd, rename_exchange = -100, 2
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                       ctypes.c_uint)
+    if rename(at_fdcwd, os.fsencode(staged), at_fdcwd, os.fsencode(installed),
+              rename_exchange) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), installed)
+
+
 def install(root):
-    built = [root / "amd64/bin" / name for name in ("6a", "6c", "6l")]
-    built += sorted((root / "amd64/lib").glob("*.a"))
-    changed = 0
-    for source in built:
-        rel = source.relative_to(root)
-        target = CHECKOUT / rel
-        if target.is_file() and target.read_bytes() == source.read_bytes():
-            continue
-        fresh = target.with_name(target.name + ".new")
-        shutil.copyfile(source, fresh)
-        fresh.chmod(0o755 if "bin" in rel.parts else 0o644)
-        os.replace(fresh, target)
-        print(f"installed {rel}")
-        changed += 1
-    print(f"boot/install-toolchain: {changed} installed, {len(built) - changed} already current")
+    installed = CHECKOUT / "amd64"
+    guest = root / "amd64"
+    for tree in (installed, guest):
+        for directory in (tree, tree / "bin", tree / "lib"):
+            if directory.is_symlink() or not directory.is_dir():
+                raise SystemExit(f"boot/install-toolchain: expected directory {directory}")
+    built = [Path("bin") / name for name in ("6a", "6c", "6l")]
+    built += [Path("lib") / name for name in sorted(
+        {p.name for tree in (installed, guest) for p in (tree / "lib").glob("*.a")}
+        | {"libc.a"})]
+    changes = []
+    for rel in built:
+        source, target = guest / rel, installed / rel
+        if source.is_symlink() or not source.is_file() or not source.stat().st_size:
+            raise SystemExit(f"boot/install-toolchain: expected nonempty build output {source}")
+        mode = 0o755 if rel.parts[0] == "bin" else 0o644
+        if (target.is_symlink() or not target.is_file() or
+                target.stat().st_mode & 0o777 != mode or
+                not filecmp.cmp(source, target, shallow=False)):
+            changes.append((rel, mode))
+
+    if changes:
+        with tempfile.TemporaryDirectory(prefix=".install-toolchain-", dir=CHECKOUT) as tmp:
+            staged = Path(tmp) / "amd64"
+            subprocess.run(["cp", "-a", "--reflink=always", "--", installed, staged], check=True)
+            for rel, mode in changes:
+                fresh = staged / rel
+                fresh.unlink(missing_ok=True)
+                shutil.copyfile(guest / rel, fresh)
+                fresh.chmod(mode)
+            exchange_dirs(staged, installed)
+    for rel, _ in changes:
+        print(f"installed amd64/{rel}")
+    print(f"boot/install-toolchain: {len(changes)} installed, "
+          f"{len(built) - len(changes)} already current")
 
 
 def main():

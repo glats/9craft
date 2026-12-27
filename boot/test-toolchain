@@ -5,13 +5,14 @@ One disposable tree, without any ignored build output under sys/src.  Phase 1:
 cc, 6c, 6a and 6l are rebuilt and installed, then the libraries, then
 boot/toolchain.c and the tests in sys/src/cmd/6c/test run, then all of
 sys/src/cmd and /sys/src/9/pc64 are built.  Phase 2 boots that kernel on the
-same tree and runs boot/toolchain.c again with the installed compiler.  The
-checkout's amd64/ must be the same before and after.
+same tree and reruns the smoke test and compiler regressions.  The checkout's
+amd64/ must be the same before and after.
 
 Usage: boot/test-toolchain [--tcg] [--timeout seconds]
 """
 import argparse
 import hashlib
+import os
 import signal
 import subprocess
 import sys
@@ -22,8 +23,7 @@ CHECKOUT = Path(__file__).resolve().parent.parent
 EXEC = CHECKOUT / "boot/exec"
 
 SMOKE = """fn smoke {
-	cd /tmp
-	6c $* -o toolchain.6 /root/boot/toolchain.c && 6l -o 6.toolchain toolchain.6 && ./6.toolchain
+	cd /tmp && /amd64/bin/6c $* -o toolchain.6 /root/boot/toolchain.c && /amd64/bin/6l -o 6.toolchain toolchain.6 && ./6.toolchain
 }
 """
 
@@ -39,31 +39,31 @@ fn die {
 
 COMPILER = """step compiler
 for(d in cc 6c 6a 6l){
-	cd /sys/src/cmd/$d
-	mk nuke >/tmp/toolchain.log >[2=1] && mk install >>/tmp/toolchain.log >[2=1] || die compiler-$d
+	cd /sys/src/cmd/$d || die compiler-$d-directory
+	mk nuke >/tmp/toolchain.log >[2=1] && mk -a install >>/tmp/toolchain.log >[2=1] || die compiler-$d
 }
 """
 
 LIBRARIES = """step libraries
-cd /sys/src
-mk libs >/tmp/toolchain.log >[2=1] || die libraries
+cd /sys/src || die libraries-directory
+mk freshlibs >/tmp/toolchain.log >[2=1] || die libraries
 """
 
 TESTS = """step tests
+cmp /sys/src/cmd/6c/6.out /amd64/bin/6c >/tmp/toolchain.log >[2=1] || die installed-compiler
 smoke >/tmp/toolchain.log >[2=1] || die smoke
 smoke -N >/tmp/toolchain.log >[2=1] || die smoke-unoptimized
-if(test -f /sys/src/cmd/6c/test/mkfile){
-	cd /sys/src/cmd/6c/test
-	mk test >/tmp/toolchain.log >[2=1] || die 6c-test
-}
+cd /sys/src/cmd/6c/test || die 6c-test-directory
+test -f mkfile || die 6c-test-mkfile
+mk test >/tmp/toolchain.log >[2=1] || die 6c-test
 """
 
 USERLAND = """step userland
-cd /sys/src/cmd
-mk install >/tmp/toolchain.log >[2=1] || die userland
+cd /sys/src/cmd || die userland-directory
+mk -i install >/tmp/toolchain.log >[2=1] || die userland
 step kernel
-cd /sys/src/9/pc64
-mk >/tmp/toolchain.log >[2=1] || die kernel
+cd /sys/src/9/pc64 || die kernel-directory
+rm -f 9pc64 pc64.6 >/tmp/toolchain.log >[2=1] && mk -i >>/tmp/toolchain.log >[2=1] || die kernel
 step done
 """
 
@@ -120,20 +120,27 @@ def main():
                                capture_output=True, text=True).stdout.strip())
     try:
         drop_build_output(root)
+        bootstrap = root / "amd64/bin/6c"
+        check("the bootstrap compiler is inside the prepared tree",
+              bootstrap.resolve() == root.resolve() / "amd64/bin/6c" and bootstrap.is_file())
+        future = max(time.time(), bootstrap.stat().st_mtime) + 86400
+        os.utime(bootstrap, (future, future), follow_symlinks=False)
         code, out = exec_guest(PRELUDE + COMPILER + LIBRARIES + TESTS + USERLAND,
                                "--root", str(root), *flags, timeout=args.timeout)
         check("toolchain, libraries, tests, userland and kernel build",
               code == 0 and "STEP done" in out, out[-4000:] if code else step_times(out))
+        check("the future-dated bootstrap compiler was replaced",
+              bootstrap.stat().st_mtime < future)
 
         built = root / "sys/src/9/pc64/9pc64"
         check("the build produced 9pc64",
               built.is_file() and built.stat().st_size > 1 << 20)
 
         code, out = exec_guest(
-            SMOKE + "smoke\n",
+            PRELUDE + TESTS + "echo installed-toolchain-tested\n",
             "--root", str(root), "--kernel", str(built), *flags, timeout=args.timeout)
         check("the built kernel boots and the installed toolchain works",
-              code == 0 and "toolchain checks passed" in out, out[-2000:])
+              code == 0 and "installed-toolchain-tested" in out, out[-2000:])
     finally:
         subprocess.run([str(EXEC), "--drop", str(root)], capture_output=True)
     check("the prepared tree is gone", not root.exists())

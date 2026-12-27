@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Make this checkout's compiler and libraries the ones guests run.
+
+In a disposable tree: cc, 6c, 6a and 6l are built, then the libraries, then the
+compiler again, so the installed one is compiled by the new compiler and linked
+with the new libraries.  boot/toolchain.c and the tests in
+sys/src/cmd/6c/test must pass.  Only then are amd64/bin/{6a,6c,6l} and
+amd64/lib/*.a copied into the checkout.  Other programs in amd64/bin stay as
+the pinned image built them.  boot/getbin restores the stock files.
+
+Usage: boot/install-toolchain [--tcg] [--timeout seconds]
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name, str(CHECKOUT / "boot" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+toolchain = load("test-toolchain")
+
+
+def install(root):
+    built = [root / "amd64/bin" / name for name in ("6a", "6c", "6l")]
+    built += sorted((root / "amd64/lib").glob("*.a"))
+    changed = 0
+    for source in built:
+        rel = source.relative_to(root)
+        target = CHECKOUT / rel
+        if target.is_file() and target.read_bytes() == source.read_bytes():
+            continue
+        fresh = target.with_name(target.name + ".new")
+        shutil.copyfile(source, fresh)
+        fresh.chmod(0o755 if "bin" in rel.parts else 0o644)
+        os.replace(fresh, target)
+        print(f"installed {rel}")
+        changed += 1
+    print(f"boot/install-toolchain: {changed} installed, {len(built) - changed} already current")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tcg", action="store_true", help="run without KVM")
+    parser.add_argument("--timeout", type=float, default=1800,
+                        help="seconds for the guest run (default 1800)")
+    args = parser.parse_args()
+    flags = ["--tcg"] if args.tcg else []
+
+    root = Path(subprocess.run([str(toolchain.EXEC), "--prepare"], check=True,
+                               capture_output=True, text=True).stdout.strip())
+    try:
+        toolchain.drop_build_output(root)
+        code, out = toolchain.exec_guest(
+            toolchain.PRELUDE + toolchain.COMPILER + toolchain.LIBRARIES
+            + toolchain.COMPILER + toolchain.TESTS + "step done\n",
+            "--root", str(root), *flags, timeout=args.timeout)
+        toolchain.check("toolchain and libraries build and pass their tests",
+                        code == 0 and "STEP done" in out, out[-4000:] if code else "")
+        install(root)
+    finally:
+        subprocess.run([str(toolchain.EXEC), "--drop", str(root)], capture_output=True)
+
+
+def stop(signum, frame):
+    raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(2)

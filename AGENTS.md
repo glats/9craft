@@ -104,6 +104,12 @@ mount namespace only that QEMU sees, so the checkout and other runs never see
 it. Guest edits persist in `~/.local/state/9craft/home/`; a later run adds new
 files from DIR but never overwrites (delete the state directory to reload).
 
+`amd64/` comes from the pinned image, so a patch to `6c`, `6a`, `6l` or libc is
+not active in a guest until `./boot/install-toolchain` (about a minute) rebuilds
+the compiler and the libraries and installs them there. Other programs in `/bin`
+stay as the image built them. `./boot/getbin` puts the stock files back and says
+so; run the install again afterwards.
+
 To build one command inside the guest, give it a three-line mkfile:
 
 	</$objtype/mkfile
@@ -134,7 +140,7 @@ every change is intended and verified; never use it to get a weakened or
 failing check through, and report what was approved. Never delete the tag or
 disable signing. A missing tag refuses to run (exit 2), and any diff from the
 tagged version of the protected paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,sync,mkdirs,u9fs,agent,relay,test-relay,test-claude9,test-p9lint}`,
-`boot/{test-toolchain,toolchain.c}`, `tools/p9lint/**`, `.gitignore` — fails
+`boot/{test-toolchain,toolchain.c,install-toolchain}`, `tools/p9lint/**`, `.gitignore` — fails
 (exit 1). Never edit a protected path to make a check pass; ask the user
 instead.
 

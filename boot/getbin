@@ -99,6 +99,7 @@ def install(iso, tool):
             if not (tmp / name).is_file():
                 sys.exit(f"getbin: image lacks {name}")
         added = kept = 0
+        replaced = []
         for path in sorted(tmp.rglob("*")):
             rel = path.relative_to(tmp)
             dst = ROOT / rel
@@ -113,11 +114,18 @@ def install(iso, tool):
                     dst.chmod(mode)
                 kept += 1
                 continue
+            if dst.is_file():
+                replaced.append(str(rel))
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, dst)
             dst.chmod(mode)
             added += 1
     print(f"getbin: {added} files installed, {kept} already current")
+    if replaced:
+        print(f"getbin: {len(replaced)} of them replaced a different local file: "
+              + " ".join(replaced[:5]) + (" ..." if len(replaced) > 5 else "") + "\n"
+              "getbin: an installed toolchain from this checkout is now stock again; "
+              "run ./boot/install-toolchain if you use one")
 
 
 def main():

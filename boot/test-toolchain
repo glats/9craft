@@ -27,7 +27,7 @@ SMOKE = """fn smoke {
 }
 """
 
-BUILD = """fn step {
+PRELUDE = """fn step {
 	echo STEP $1 `{date -n}
 }
 fn die {
@@ -35,22 +35,30 @@ fn die {
 	echo FAILED $1
 	exit failed
 }
-""" + SMOKE + """step compiler
+""" + SMOKE
+
+COMPILER = """step compiler
 for(d in cc 6c 6a 6l){
 	cd /sys/src/cmd/$d
 	mk nuke >/tmp/toolchain.log >[2=1] && mk install >>/tmp/toolchain.log >[2=1] || die compiler-$d
 }
-step libraries
+"""
+
+LIBRARIES = """step libraries
 cd /sys/src
 mk libs >/tmp/toolchain.log >[2=1] || die libraries
-step tests
+"""
+
+TESTS = """step tests
 smoke >/tmp/toolchain.log >[2=1] || die smoke
 smoke -N >/tmp/toolchain.log >[2=1] || die smoke-unoptimized
 if(test -f /sys/src/cmd/6c/test/mkfile){
 	cd /sys/src/cmd/6c/test
 	mk test >/tmp/toolchain.log >[2=1] || die 6c-test
 }
-step userland
+"""
+
+USERLAND = """step userland
 cd /sys/src/cmd
 mk install >/tmp/toolchain.log >[2=1] || die userland
 step kernel
@@ -112,7 +120,8 @@ def main():
                                capture_output=True, text=True).stdout.strip())
     try:
         drop_build_output(root)
-        code, out = exec_guest(BUILD, "--root", str(root), *flags, timeout=args.timeout)
+        code, out = exec_guest(PRELUDE + COMPILER + LIBRARIES + TESTS + USERLAND,
+                               "--root", str(root), *flags, timeout=args.timeout)
         check("toolchain, libraries, tests, userland and kernel build",
               code == 0 and "STEP done" in out, out[-4000:] if code else step_times(out))
 

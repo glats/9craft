@@ -68,6 +68,7 @@ PROTECTED = (
     "boot/test-kernel",
     "boot/test-toolchain",
     "boot/toolchain.c",
+    "boot/install-toolchain",
     "boot/exec",
     "boot/qemu",
     "boot/profile",

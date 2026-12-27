@@ -60,7 +60,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 1B (Stage 2B) — Hackable OS Enhancements and Opt-In Packages (`rog`)
 
-- Status: planned (2026-12-26), awaiting user decisions; no implementation. Independent of the parked 1A tasks. See `tasks/delivery-1b-os-enhancements.md`.
+- Status: T1–T4 done; `./boot/check --full` passed (commit `e61aabf8c8`). D3 skip, D4 defer; D5/D6 and remaining deliverables remain deferred. See `tasks/delivery-1b-os-enhancements.md`.
 - Dependencies: Delivery 0.
 - Prerequisite before `6c` / `libc` / `/sys/include` changes: extend `./boot/check --full` to rebuild `6c`, `libc`, and dependent userland targets (not just `9pc64` and touched directories).
 - Deliverables:

@@ -112,8 +112,8 @@ To build one command inside the guest, give it a three-line mkfile:
 
 ## Before you offer a change
 
-	./boot/check          # ~112s: everything except a kernel rebuild
-	./boot/check --full   # ~138s: also rebuild and boot 9pc64
+	./boot/check          # ~112s: everything except a toolchain or kernel rebuild
+	./boot/check --full   # ~7.5min: also rebuild and boot the toolchain and 9pc64
 
 It fails on a Unixism in a line you wrote, on a compiler warning on a line you
 wrote, on an rc script real rc(1) cannot parse, on a broken `mk` in a directory
@@ -134,8 +134,15 @@ every change is intended and verified; never use it to get a weakened or
 failing check through, and report what was approved. Never delete the tag or
 disable signing. A missing tag refuses to run (exit 2), and any diff from the
 tagged version of the protected paths — `boot/{check,test,test-kernel,exec,qemu,profile,getbin,plan9.ini,iso.pin,sync,mkdirs,u9fs,agent,relay,test-relay,test-claude9,test-p9lint}`,
-`tools/p9lint/**`, `.gitignore` — fails (exit 1). Never edit a protected path
-to make a check pass; ask the user instead.
+`boot/{test-toolchain,toolchain.c}`, `tools/p9lint/**`, `.gitignore` — fails
+(exit 1). Never edit a protected path to make a check pass; ask the user
+instead.
+
+A changed compiler, assembler, linker, libc or header source (or `--full`) runs
+`boot/test-toolchain`: in a disposable tree it rebuilds `cc`, `6c`, `6a`, `6l`
+and the libraries, runs `boot/toolchain.c` and `sys/src/cmd/6c/test`, builds all
+of `sys/src/cmd` and `9pc64`, and boots it. The checkout's `amd64/` stays as it
+was.
 
 Kernel rebuilds are hash-cached on non-doc `sys/src/9` sources, so a note there
 costs nothing; `--full` forces one. `./boot/test` always runs; keep it.

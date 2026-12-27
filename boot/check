@@ -2,7 +2,7 @@
 """Verify this checkout before its change is offered, and refuse a weakened gate.
 
 Usage: boot/check         what every change must pass
-       boot/check --full  also rebuild and boot the kernel
+       boot/check --full  also rebuild and boot the toolchain and the kernel
 
 The gate.  `gate-approved` is a tag only the user creates or moves; it records
 which version of the checks below the user reviewed.  Every protected path must
@@ -19,8 +19,9 @@ runs mk(1) in every touched build directory, and reports a warning on a changed
 line as a failure; and boot/test, the diskless loop end to end.
 
 --full, or a changed hash of non-doc sys/src/9 sources, adds the kernel build
-and boot.  That hash lives in the local gitignored cache, so editing
-sys/src/9/AGENTS.md never forces a kernel rebuild.
+and boot.  --full, or a changed hash of the compiler, assembler, linker, libc or
+header sources, adds boot/test-toolchain.  Both hashes live in the local
+gitignored cache, so editing sys/src/9/AGENTS.md never forces a rebuild.
 
 Exit status: 0 pass, 1 a check failed, 2 cannot run.
 """
@@ -39,6 +40,19 @@ from pathlib import Path
 CHECKOUT = Path(__file__).resolve().parent.parent
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "9craft"
 KERNEL_STAMP = CACHE / "kernel.hash"
+TOOLCHAIN_STAMP = CACHE / "toolchain.hash"
+# A change here reaches every program only once the toolchain is rebuilt.
+TOOLCHAIN = (
+    "sys/src/cmd/cc",
+    "sys/src/cmd/6c",
+    "sys/src/cmd/6a",
+    "sys/src/cmd/6l",
+    "sys/src/libc",
+    "sys/include",
+    "amd64/include",
+    "boot/test-toolchain",
+    "boot/toolchain.c",
+)
 GATE_STAMP = CACHE / "gate.commit"
 TAG = "gate-approved"
 GUEST = "usr/glenda/tmp/check"
@@ -52,6 +66,8 @@ PROTECTED = (
     "boot/check",
     "boot/test",
     "boot/test-kernel",
+    "boot/test-toolchain",
+    "boot/toolchain.c",
     "boot/exec",
     "boot/qemu",
     "boot/profile",
@@ -385,9 +401,10 @@ def select(binary, mode, paths):
     return [line for line in done.stdout.splitlines() if line.strip()]
 
 
-def kernel_hash():
-    """Hash the non-doc sys/src/9 sources; a note alone must not rebuild a kernel."""
-    listing = git("ls-files", "-z", "sys/src/9").stdout
+def source_hash(*paths):
+    """Hash the non-doc sources under paths; a note alone must not rebuild."""
+    listing = git("ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                  "--", *paths).stdout
     digest = hashlib.sha256()
     for rel in sorted(p for p in listing.split("\0") if p and not p.endswith(".md")):
         path = CHECKOUT / rel
@@ -401,10 +418,10 @@ def kernel_hash():
     return digest.hexdigest()
 
 
-def kernel_stamp():
-    """The kernel hash of the last pass in this checkout, or "" if there is none."""
+def stamped(stamp):
+    """The hash of the last pass in this checkout, or "" if there is none."""
     try:
-        checkout, digest = KERNEL_STAMP.read_text().splitlines()[:2]
+        checkout, digest = stamp.read_text().splitlines()[:2]
     except (OSError, ValueError):
         return ""
     # Keyed by checkout, so a pass in another clone cannot excuse this one.
@@ -416,10 +433,41 @@ def kernel_due(full):
         return True, "--full was passed"
     if not (CHECKOUT / "amd64/9pc64").exists():
         return True, "the runtime kernel is missing; run boot/getbin"
-    current = kernel_hash()
-    if current != kernel_stamp():
+    current = source_hash("sys/src/9")
+    if current != stamped(KERNEL_STAMP):
         return True, "non-doc sys/src/9 sources changed since the last passing kernel check"
     return False, f"same kernel hash as the last pass ({current[:12]})"
+
+
+def toolchain_due(full):
+    if full:
+        return True, "--full was passed"
+    current = source_hash(*TOOLCHAIN)
+    if current != stamped(TOOLCHAIN_STAMP):
+        return True, "compiler, libc or header sources changed since the last passing toolchain check"
+    return False, f"same toolchain hash as the last pass ({current[:12]})"
+
+
+def record(stamp, digest):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(str(CHECKOUT) + "\n" + digest + "\n")
+
+
+def toolchain_check(tcg, timeout):
+    argv = [str(CHECKOUT / "boot/test-toolchain"), "--timeout", str(timeout)]
+    if tcg:
+        argv.append("--tcg")
+    say("toolchain: rebuilding it and everything it compiles, this takes a few minutes")
+    digest = source_hash(*TOOLCHAIN)
+    done = subprocess.run(argv, capture_output=True, text=True)
+    if done.returncode != 0:
+        fail("boot/test-toolchain failed, so the compiler, libraries, userland or\n"
+             "kernel this branch builds do not work:\n" + done.stdout + done.stderr)
+    for line in done.stdout.splitlines():
+        if line.startswith("ok "):
+            say(line)
+    record(TOOLCHAIN_STAMP, digest)
+    say("toolchain: rebuilt, tested and recorded")
 
 
 RC_DRIVER = """cd /root/@GUEST@
@@ -447,7 +495,12 @@ st=$status
 cat /tmp/mk.log
 """
 
-OBJECT_STEP = """for(o in @LIST@){
+# The guest is always amd64, where /$objtype/mkfile sets O=6.  A flat command in
+# sys/src/cmd links as 6.name; a directory with OFILES only has name.6.
+OBJECT_STEP = """for(s in @LIST@){
+	o=6.$s
+	if(! mk -n $o >/dev/null >[2=1])
+		o=$s.6
 	mk $o >>/tmp/mk.log >[2=1]
 	if(! ~ $status '')
 		if(~ $st '')
@@ -487,8 +540,9 @@ def stage_guest(root, change, dirs, rcs):
             "path=()\nfn _outer {\nfn _check {\n" + body + "\n}\n}\n")
     objects = {}
     for rel in change.c:
-        # The guest is always amd64, where /$objtype/mkfile sets O=6.
-        objects.setdefault(str(Path(rel).parent), []).append(f"6.{Path(rel).stem}")
+        # A header is not an object; the directory's mk covers it.
+        if rel.endswith(".c"):
+            objects.setdefault(str(Path(rel).parent), []).append(Path(rel).stem)
     steps = []
     for directory in dirs:
         names = sorted(objects.get(directory, ()))
@@ -645,8 +699,7 @@ def kernel_check(full, tcg, timeout):
     for line in done.stdout.splitlines():
         if line.startswith("ok "):
             say(line)
-    CACHE.mkdir(parents=True, exist_ok=True)
-    KERNEL_STAMP.write_text(str(CHECKOUT) + "\n" + kernel_hash() + "\n")
+    record(KERNEL_STAMP, source_hash("sys/src/9"))
     say("kernel: rebuilt, booted and recorded")
 
 
@@ -668,7 +721,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--full", action="store_true",
-                        help="rebuild and boot the kernel even if its hash is unchanged")
+                        help="rebuild the toolchain and the kernel even if unchanged")
     parser.add_argument("--tcg", action="store_true", help="run QEMU without KVM")
     parser.add_argument("--timeout", type=float, default=1800,
                         help="seconds for each guest run (default 1800)")
@@ -700,6 +753,12 @@ def main():
     guest_suite(args.tcg)
 
     host = time.monotonic() - started
+    due, why = toolchain_due(args.full)
+    if due:
+        say(f"toolchain check needed: {why}")
+        toolchain_check(args.tcg, args.timeout)
+    else:
+        say(f"toolchain check skipped: {why}")
     due, why = kernel_due(args.full)
     if due:
         say(f"kernel check needed: {why}")

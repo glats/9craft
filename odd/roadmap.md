@@ -49,7 +49,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 1A (Stage 2A) — Shortest Path to a Native Plan 9 Agent (`rog`)
 
-- Status: T1, T2 and T4 done. T3 resumed with OpenRouter free models: real streaming and tool dispatch worked, but HTTP 429 blocked the edit and build. T5 remains open; the unedited baseline built and linted, and the protected gate awaits review. See `tasks/delivery-1a-native-agent.md` L18–L20.
+- Status: T1–T4 done. A native `rio` session with a free Nvidia model edited and built the fixture; the independent T5 guest build, execution and lint passed. The repository gate is pending. See `tasks/delivery-1a-native-agent.md` L21–L22.
 - Dependencies: Delivery 0.
 - Deliverables:
   1. Native Go bootstrap (`boot/getgo` + `ramfs` caches) and `p9lint` running natively inside 9front (without requiring GNU `git` or `.git`).

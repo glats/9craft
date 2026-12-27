@@ -30,7 +30,7 @@ PROVIDERS = {
     "ollama": ("https://ollama.com/v1/chat/completions",
                "deepseek-v4.1-flash", "ollama_api_key"),
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
-                   "prime-intellect/intellect-4:free", "openrouter_api_key"),
+                   "nvidia/nemotron-3.5-lightning:free", "openrouter_api_key"),
 }
 LIMITS = ["--max-requests", "20", "--max-tokens", "4096", "--max-seconds", "1800"]
 ENDPOINT = "http://10.0.2.100:8080/v1/chat/completions"

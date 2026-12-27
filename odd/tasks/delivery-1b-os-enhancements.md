@@ -58,7 +58,7 @@ SourceHut `zuke` returned "not found" over HTTPS. Whether any of these builds ag
 
 ### Deferred elsewhere
 
-1A T3 (real-model session) and T5 remain open after the OpenRouter free trials (1A L18–L20). Nothing here depends on them.
+1A passed the real-model session and native guest checks with Nvidia (1A L21–L22). Nothing here depends on 1A.
 
 ## Proposed first slice
 

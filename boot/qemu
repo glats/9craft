@@ -3,17 +3,22 @@
 # u9fs runs as a QEMU child on 10.0.2.1:564, so the host opens no listening
 # port.  Interactive and in write mode: guest edits land in the served tree,
 # and u9fs hides and denies its .git.  Quit the serial console with Ctrl-a x.
+# -home keeps a personal home out of the tree: a private mount namespace puts
+# a per-source state directory over usr/glenda for QEMU and its u9fs alone.
 set -euo pipefail
 checkout=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd -- "$checkout"
 
 usage() {
 	cat <<'EOF'
-usage: boot/qemu [-vga] [-root dir] [-m memory] [-smp cpus] [-tcg]
+usage: boot/qemu [-vga [-home dir]] [-root dir] [-m memory] [-smp cpus] [-tcg]
                  [-kernel file] [-ini file] [-- qemu-options...]
 Boot amd64 9front with the served tree as root over 9P.  Defaults: serial
 console, 2G RAM, 2 CPUs, KVM when accessible, this checkout as the tree.
 Exit the serial console with Ctrl-a x.
+-home serves a personal 9front home as /usr/glenda, copied without .git into
+${XDG_STATE_HOME:-$HOME/.local/state}/9craft/home; guest edits persist there,
+and neither the tree nor dir is written.
 EOF
 }
 die() { echo "boot/qemu: $*" >&2; exit 1; }
@@ -21,6 +26,7 @@ die() { echo "boot/qemu: $*" >&2; exit 1; }
 root=$checkout
 kernel=
 ini=
+home=
 mem=2G
 smp=2
 vga=false
@@ -33,10 +39,11 @@ while (($#)); do
 	-h|--help) usage; exit 0 ;;
 	-vga) vga=true; shift ;;
 	-tcg) accel=(-accel tcg); shift ;;
-	-root|-kernel|-ini|-m|-smp)
+	-root|-home|-kernel|-ini|-m|-smp)
 		(($# >= 2)) || die "$1 requires a value"
 		case $1 in
 		-root) root=$2 ;;
+		-home) home=$2 ;;
 		-kernel) kernel=$2 ;;
 		-ini) ini=$2 ;;
 		-m) mem=$2 ;;
@@ -55,9 +62,30 @@ command -v qemu-system-x86_64 >/dev/null || die 'install qemu-system-x86_64'
 [[ -f $kernel ]] || die "missing kernel: $kernel; run boot/getbin"
 [[ -x $root/amd64/bin/rc ]] || die "missing runtime in $root; run boot/getbin"
 [[ -f $ini ]] || die "missing configuration: $ini"
+if [[ -n $home ]]; then
+	$vga || die '-home needs -vga: a personal lib/profile has no serial-console case'
+	home=$(cd -- "$home" && pwd -P) || die "no such home: $home"
+	[[ $home/ != "$checkout"/* && $home/ != "$root"/* ]] || die '-home must be outside the tree'
+	[[ -f $home/lib/profile ]] || die "no lib/profile in $home"
+	state=${XDG_STATE_HOME:-$HOME/.local/state}/9craft/home/${home//\//%}
+fi
 
 boot/mkdirs "$root"
 make -s -C boot/u9fs
+
+# Links are not copied: u9fs would follow them out of the home.
+if [[ -n $home ]]; then
+	mkdir -p -- "$state"
+	while IFS= read -r -d '' path; do
+		if [[ -d $home/$path ]]; then
+			mkdir -p -- "$state/$path"
+		elif [[ ! -e $state/$path ]]; then
+			cp -p -- "$home/$path" "$state/$path"
+		elif ! cmp -s -- "$home/$path" "$state/$path"; then
+			echo "boot/qemu: keeping $state/${path#./}, which differs from $home/${path#./}" >&2
+		fi
+	done < <(cd -- "$home" && find . -name .git -prune -o \( -type d -o -type f \) -print0)
+fi
 
 # QEMU starts boot/u9fs/serve once per connection, inheriting P9CRAFT_ROOT and
 # this working directory; a relative command keeps spaces in $PWD harmless.
@@ -69,7 +97,14 @@ if $vga; then
 	graphics=(-vga std)
 	append='console=0 baud=115200 monitor=vesa vgasize=1280x800x32 mouseport=ps2intellimouse'
 fi
-exec qemu-system-x86_64 "${accel[@]}" -m "$mem" -smp "$smp" \
+qemu=(qemu-system-x86_64 "${accel[@]}" -m "$mem" -smp "$smp" \
 	"${graphics[@]}" -serial mon:stdio \
 	-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56 \
-	-netdev "$network" -kernel "$kernel" -initrd "$ini" -append "$append" "$@"
+	-netdev "$network" -kernel "$kernel" -initrd "$ini" -append "$append" "$@")
+[[ -n $home ]] || exec "${qemu[@]}"
+# The second mkdirs fills in what the personal home lacks.
+exec unshare --map-current-user --keep-caps --mount -- bash -ec '
+	mount --bind -- "$1" "$2/usr/glenda"
+	boot/mkdirs "$2"
+	shift 2
+	exec "$@"' boot/qemu "$state" "$root" "${qemu[@]}"

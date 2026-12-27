@@ -89,6 +89,7 @@ takes about 10 seconds.
 	./boot/exec -- -                   # same, program on stdin
 	./boot/exec --write -- '...'       # the checkout itself, edits persist
 	./boot/qemu                        # interactive; quit with Ctrl-a x
+	./boot/qemu -vga -home DIR         # rio with a personal home from outside
 
 Exit status 0 is guest success, 1 guest failure, 2 harness failure. Feed the
 program on stdin with `-- -` whenever it contains `$`, so the host shell cannot
@@ -97,6 +98,11 @@ expand it.
 `/boot` and `/tools` are read-only in the guest and `/.git` is hidden and
 denied, so Git history and host-executed scripts stay out of reach of guest code
 in both modes. Disposable mode discards guest writes; `--write` keeps them.
+
+`-home` puts a state copy of DIR (no `.git`, no links) over `usr/glenda` in a
+mount namespace only that QEMU sees, so the checkout and other runs never see
+it. Guest edits persist in `~/.local/state/9craft/home/`; a later run adds new
+files from DIR but never overwrites (delete the state directory to reload).
 
 To build one command inside the guest, give it a three-line mkfile:
 

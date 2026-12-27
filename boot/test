@@ -4,8 +4,9 @@
 Runs boot/exec on a disposable copy and checks: headless boot over 9P, the
 runtime binaries present without .git, native mk/6c/6l, 9P read/write, the
 .git and boot/ read-only guards, guest failure and timeout exit codes, that
-the run directory and processes are gone afterwards, and that two concurrent
-runs do not disturb each other.
+the run directory and processes are gone afterwards, that two concurrent
+runs do not disturb each other, and that a home loaded by boot/qemu -home
+never reaches the tree or boot/exec.
 """
 import argparse
 import os
@@ -31,6 +32,46 @@ def check(name, condition, detail=""):
     if not condition:
         raise SystemExit(f"boot/test: FAIL {name}{': ' + detail if detail else ''}")
     print(f"ok {name}{(' — ' + detail) if detail else ''}", flush=True)
+
+
+def personal_home(scratch, flags):
+    """Boot boot/qemu -home with a profile that reports on the serial line."""
+    home = scratch / "home"
+    (home / "lib").mkdir(parents=True)
+    (home / ".git").mkdir()
+    (home / ".git/config").write_text("private\n")
+    marker = f"personal-{os.getpid()}"
+    (home / marker).write_text(marker + "\n")
+    (home / "lib/profile").write_text(
+        "{\n"
+        f"cat $home/{marker}\n"
+        "if(test -e $home/.git) echo GIT-VISIBLE\n"
+        f"echo edited >$home/{marker}.guest\n"
+        "echo home-done\n"
+        "} >/dev/eia0\n"
+        "echo reboot >/dev/reboot\n")
+    qemu = [str(CHECKOUT / "boot/qemu"), "-home", str(home),
+            *("-tcg" for _ in flags)]
+    env = dict(os.environ, XDG_STATE_HOME=str(scratch / "state"))
+    refused = subprocess.run(qemu, env=env, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=60)
+    check("-home without -vga refused",
+          refused.returncode != 0 and "needs -vga" in refused.stderr)
+    done = subprocess.run([*qemu, "-vga", "--", "-display", "none", "-no-reboot"],
+                          env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=300)
+    out = done.stdout.decode(errors="replace")
+    check("-home serves the personal home without .git",
+          marker in out and "home-done" in out and "GIT-VISIBLE" not in out,
+          "" if "home-done" in out else out[-600:])
+    check("guest edits persist in the state directory",
+          len(list((scratch / "state").rglob(f"{marker}.guest"))) == 1)
+    leaked = sorted(str(p) for p in (CHECKOUT / "usr").rglob(f"{marker}*"))
+    check("nothing personal reaches the checkout", not leaked, " ".join(leaked))
+    code, out, _ = exec_guest(f"test -e /usr/glenda/{marker} && echo LEAKED\n"
+                              "status=()\n", *flags)
+    check("boot/exec never sees the personal home",
+          code == 0 and "LEAKED" not in out, out[-300:])
 
 
 def main():
@@ -217,9 +258,11 @@ EOF
     check("concurrent runs", codes == (0, 0), f"{codes} in {time.monotonic() - started:.1f}s")
     after = sorted(p.name for p in runs.glob("run-*")) if runs.is_dir() else []
     check("concurrent runs cleaned up", after == before, str(after))
+    personal_home(runs, flags)
     shutil.rmtree(runs, ignore_errors=True)
     check("the run directory is gone", not runs.exists())
-    print("PASS: diskless headless loop, guards, exit codes, cleanup", flush=True)
+    print("PASS: diskless headless loop, guards, exit codes, cleanup, home isolation",
+          flush=True)
 
 
 if __name__ == "__main__":

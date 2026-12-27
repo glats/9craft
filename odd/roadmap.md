@@ -83,4 +83,4 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 ### Open notes
 
 - Delivery 2 must decide how `sysupdate` on the installed machine tracks this fork, since `rc/bin/sysupdate` pulls official 9front. Recommended: point it at `glats/9craft`; 9front changes still enter through `rog` (Delivery 0.5).
-- Proposed, not approved: `boot/qemu -vga -home <dir>` to load the user's personal home (`glats/plan9home`) into the disposable or ignored `usr/glenda`, never into this repository and never used by `boot/exec` or `boot/test`.
+- Done (2026-12-26): `boot/qemu -vga -home <dir>` loads the user's personal home (`glats/plan9home`) from a state directory outside this repository, invisible to `boot/exec`; see `tasks/personal-home.md`.

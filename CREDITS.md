@@ -145,6 +145,38 @@ OF THIS SOFTWARE OR ITS FITNESS FOR ANY PARTICULAR PURPOSE.
 Bootstrap binaries extracted from the pinned image in `boot/iso.pin` are not
 committed; the image's own licenses apply.
 
+## generated9 amd64 compiler tests and fixes
+
+`sys/src/cmd/6c/test` comes from
+[`paolomarrone/generated9`](https://github.com/paolomarrone/generated9) at
+`ed2914c408a9`. Local changes: the `mkfile` builds `../6.out` when it is
+missing, and `spill.c` adds the `cxshift` and `cxasshift` cases, because the
+imported shift cases pass with the stock compiler.
+
+New generated9 contributions are MIT licensed; its notice:
+
+```text
+Copyright (c) 2026 Paolo Marrone
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Copyright and licensing
 
 9front is distributed under the MIT license. The authoritative statement is

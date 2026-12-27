@@ -1,0 +1,19 @@
+</$objtype/mkfile
+
+test:V:	../$O.out
+	for(mode in optimized unoptimized){
+		flags=()
+		if(~ $mode unoptimized) flags=-N
+		for(t in compare spill){
+			../$O.out $flags -o $t.$O $t.c
+			$LD -o $O.$t $t.$O
+			./$O.$t
+		}
+	}
+
+../$O.out:
+	cd ..
+	mk
+
+clean nuke:V:
+	rm -f compare.$O $O.compare spill.$O $O.spill

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Start an interactive claude9 session in a contained 9front guest.
 
-Usage: boot/agent [--project DIR] [--key-file FILE] [boot/relay options]
+Usage: boot/agent [--provider {ollama,openrouter}] [--model NAME] [options]
 
-claude9 runs in a rio window against Ollama Cloud through boot/relay.  The key
-is read by the relay from an inherited descriptor of the sops-nix secret file;
+claude9 runs in a rio window against Ollama Cloud by default. Use
+--provider openrouter for a free model; its default key requires a :free model.
+Free endpoints may log prompts, so do not send private code.
+The key is read by the relay from an inherited descriptor of the secret file;
 it never enters the guest, an argument or the environment.  The guest holds the
 committed source, the pinned claude9 and Go, and a copy of DIR (by default a
 small synthetic C program) at /usr/glenda/project.  Nothing is copied back.
@@ -17,15 +19,19 @@ import argparse
 import importlib.machinery
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parent.parent
-UPSTREAM = "https://ollama.com/v1/chat/completions"
-MODEL = "deepseek-v4.1-flash"
-KEY_FILE = Path.home() / ".config/sops-nix/secrets/ai/ollama_api_key"
+PROVIDERS = {
+    "ollama": ("https://ollama.com/v1/chat/completions",
+               "deepseek-v4.1-flash", "ollama_api_key"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
+                   "prime-intellect/intellect-4:free", "openrouter_api_key"),
+}
 LIMITS = ["--max-requests", "20", "--max-tokens", "4096", "--max-seconds", "1800"]
 ENDPOINT = "http://10.0.2.100:8080/v1/chat/completions"
 
@@ -52,7 +58,7 @@ OFILES=sum.$O
 </sys/src/cmd/mkone
 """
 
-GO = f"""#!/bin/rc
+GO = """#!/bin/rc
 cd /usr/glenda/claude9 && mk claude9fs >/dev/null || exec rc -i
 bind -a /usr/glenda/claude9 /bin
 mkdir /usr/glenda/project.orig
@@ -63,7 +69,7 @@ if(test -x /usr/glenda/watch)
 	/usr/glenda/watch &
 CLAUDEPRICEFETCH=0
 echo AGENT-READY >/dev/eia0
-claudetalk -d -P openai -M {MODEL} -b {ENDPOINT} -w /usr/glenda/project
+claudetalk -d -P openai -M '{model}' -b {endpoint} -w /usr/glenda/project
 exec rc -i
 """
 RIOSTART = """#!/bin/rc
@@ -113,15 +119,29 @@ echo '--- end'
 
 def main():
     parser = argparse.ArgumentParser(
-        usage="%(prog)s [--project DIR] [--key-file FILE] [boot/relay options]",
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+        usage="%(prog)s [--provider {ollama,openrouter}] [--model NAME] "
+              "[--project DIR] [--key-file FILE] [boot/relay options]",
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False)
+    parser.add_argument("--provider", choices=PROVIDERS, default="ollama")
+    parser.add_argument("--model", help="model override for the selected provider")
     parser.add_argument("--project", help="directory outside the checkout to work on")
-    parser.add_argument("--upstream", default=UPSTREAM)
+    parser.add_argument("--upstream", help="custom URL; requires its own --key-file")
     parser.add_argument("--key-file", type=Path)
     args, extra = parser.parse_known_args()
-    if args.upstream != UPSTREAM and args.key_file is None:
+    default_url, default_model, key_name = PROVIDERS[args.provider]
+    upstream = default_url if args.upstream is None else args.upstream
+    model = default_model if args.model is None else args.model
+    if not re.fullmatch(r"[a-zA-Z0-9_.~:/-]+", model):
+        parser.error("invalid --model name")
+    if args.key_file is None and upstream != default_url:
         parser.error("another --upstream needs its own --key-file; "
-                     "the Ollama key goes to Ollama only")
+                     f"the default {args.provider} key stays with its provider")
+    openrouter = upstream == PROVIDERS["openrouter"][0]
+    free = openrouter and model.partition(":")[2] == "free"
+    if openrouter and not free and args.key_file is None:
+        parser.error("OpenRouter models without :free need an explicit --key-file")
+    key_file = args.key_file or Path.home() / ".config/sops-nix/secrets/ai" / key_name
 
     claude9 = load("test-claude9")
     go = load("test-p9lint")
@@ -134,8 +154,8 @@ def main():
             project.mkdir()
             (project / "sum.c").write_text(PROGRAM)
             (project / "mkfile").write_text(MKFILE)
-        for name, text in (("go", GO), ("riostart", RIOSTART),
-                           ("check", check_script(goroot))):
+        for name, text in (("go", GO.format(model=model, endpoint=ENDPOINT)),
+                           ("riostart", RIOSTART), ("check", check_script(goroot))):
             (scratch / name).write_text(text)
             (scratch / name).chmod(0o755)
         stages = [f"{claude9.source()}@{claude9.PIN}=usr/glenda/claude9",
@@ -144,13 +164,16 @@ def main():
                   f"{scratch}/go=usr/glenda/go",
                   f"{scratch}/check=usr/glenda/check",
                   f"{scratch}/riostart=usr/glenda/bin/rc/riostart"]
-        key = os.open(args.key_file or KEY_FILE, os.O_RDONLY)
-        argv = [str(CHECKOUT / "boot/relay"), "--upstream", args.upstream, "--model", MODEL,
-                "--key-fd", str(key), "--vga", *LIMITS]
+        argv = [str(CHECKOUT / "boot/relay"), "--upstream", upstream, "--model", model,
+                "--vga", *LIMITS]
+        if free:
+            argv.append("--openrouter-free")
         for stage in stages:
             argv += ["--stage", stage]
+        key = os.open(key_file, os.O_RDONLY)
         try:
-            return subprocess.run(argv + extra, pass_fds=(key,)).returncode
+            return subprocess.run(
+                argv + ["--key-fd", str(key)] + extra, pass_fds=(key,)).returncode
         finally:
             os.close(key)
 

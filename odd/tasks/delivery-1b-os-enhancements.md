@@ -58,7 +58,7 @@ SourceHut `zuke` returned "not found" over HTTPS. Whether any of these builds ag
 
 ### Deferred elsewhere
 
-1A T3 (real-model session) and T5 are **parked, not done**: the Ollama Cloud monthly quota is exhausted (1A L13, L17). Nothing here depends on them.
+1A T3 (real-model session) and T5 remain open after the OpenRouter free trials (1A L18–L20). Nothing here depends on them.
 
 ## Proposed first slice
 

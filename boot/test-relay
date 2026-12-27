@@ -432,15 +432,24 @@ def relay_limits():
         check("--stage refuses the checkout, home, dot names, links, escapes and "
               "unverified pins", not accepted and module.staged(f"{outside}/plain=x"),
               str(accepted))
-        done = subprocess.run(
-            [str(CHECKOUT / "boot/agent"), "--upstream", "http://127.0.0.1:9/"],
-            capture_output=True, text=True, env=dict(os.environ, HOME=scratch))
-        check("boot/agent keeps the default key for the default upstream",
-              done.returncode == 2 and "--key-file" in done.stderr, done.stderr[-500:])
+        for provider in ("ollama", "openrouter"):
+            done = subprocess.run(
+                [str(CHECKOUT / "boot/agent"), "--provider", provider,
+                 "--upstream", "http://127.0.0.1:9/"],
+                capture_output=True, text=True, env=dict(os.environ, HOME=scratch))
+            check(f"boot/agent keeps the default {provider} key with its own endpoint",
+                  done.returncode == 2 and "--key-file" in done.stderr, done.stderr[-500:])
+        for model in ("vendor/paid", "vendor/coder:online:free"):
+            done = subprocess.run(
+                [str(CHECKOUT / "boot/agent"), "--provider", "openrouter", "--model", model],
+                capture_output=True, text=True, env=dict(os.environ, HOME=scratch))
+            check(f"the default OpenRouter key refuses {model} before opening the key",
+                  done.returncode == 2 and ":free" in done.stderr
+                  and "--key-file" in done.stderr, done.stderr[-500:])
 
-    def ask(url, payload, budget=5):
+    def ask(url, payload, budget=5, model=MODEL, free=False):
         with tempfile.TemporaryDirectory() as private:
-            relay = module.Relay(f"{private}/s", url, MODEL, "", budget, 64, 60)
+            relay = module.Relay(f"{private}/s", url, model, "", budget, 64, 60, free)
             threading.Thread(target=relay.serve_forever, daemon=True).start()
             replies = []
             for raw in payload:
@@ -461,6 +470,19 @@ def relay_limits():
         return (f"POST /v1/chat/completions HTTP/1.1\r\n{headers}\r\n{body}").encode()
 
     plain = f"http://127.0.0.1:{upstream.server_port}/x"
+    free_model = "vendor/coder:free"
+    messages = [{"role": "user", "content": "Edit sum.c"}]
+    fields = {"model": free_model, "messages": messages, "stream": True,
+              "tools": [{"type": "function", "function": {"name": "mk"}}]}
+    free_requests = [fields | extensions for extensions in (
+        {"model": "vendor/paid"}, {"models": ["vendor/paid"]},
+        {"plugins": [{"id": "web"}]}, {"tools": [{"type": "web_search"}]}, {},
+    )]
+    replies = ask(plain, [post(json.dumps(body)) for body in free_requests],
+                  budget=1, model=free_model, free=True)
+    check("free routing accepts client tools but refuses paid models, fallbacks and tools",
+          replies == ["403", "403", "403", "403", "200"] and len(upstream.seen) == 1
+          and upstream.seen[-1][2]["model"] == free_model, str(replies))
     replies = ask(plain, [post(request("ok", max_tokens=100000)), post(request("ok"))],
                   budget=1)
     check("request budget is enforced", replies == ["200", "429"], str(replies))

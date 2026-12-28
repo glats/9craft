@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 RELAY = CHECKOUT / "boot/relay"
@@ -396,6 +397,34 @@ def unrestricted():
     return guest.main()
 
 
+def request_budgets():
+    """The request budget boot/agent hands boot/relay, without booting a guest."""
+    loader = importlib.machinery.SourceFileLoader("boot_agent", str(CHECKOUT / "boot/agent"))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    pins = SimpleNamespace(source=lambda: "s", PIN="p", archive=lambda: "a", SHA256="h",
+                           VERSION="v")
+    module.load = lambda name: pins
+    launched = []
+    module.subprocess = SimpleNamespace(
+        run=lambda argv, **kwargs: launched.append(argv) or SimpleNamespace(returncode=0))
+    saved = sys.argv
+    try:
+        with tempfile.NamedTemporaryFile() as key:
+            for provider, model in (("openrouter", "vendor/coder:free"),
+                                    ("openrouter", "vendor/paid"),
+                                    ("ollama", "vendor/coder:free")):
+                sys.argv = ["boot/agent", "--provider", provider, "--model", model,
+                            "--key-file", key.name]
+                module.main()
+    finally:
+        sys.argv = saved
+    budgets = [argv[argv.index("--max-requests") + 1] for argv in launched]
+    check("only a free OpenRouter model gets the larger default request budget",
+          budgets == ["60", "20", "20"], str(budgets))
+
+
 def relay_limits():
     """Host-side rules that need no guest: budget, size, framing and TLS."""
     loader = importlib.machinery.SourceFileLoader("boot_relay", str(RELAY))
@@ -535,6 +564,7 @@ def main():
         print("note: no LAN address on this host; only loopback targets are probed")
     listeners = Listeners(addresses)
     try:
+        request_budgets()
         relay_limits()
         control(listeners, lan)
         for flags in ((), ("--vga",)):

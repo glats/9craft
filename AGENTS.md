@@ -38,6 +38,7 @@ and mkfile only — so render the page yourself with `man <name>` in the guest.
 | `/sys/src/9/pc64` | kernel for this machine; `mk` builds `9pc64` |
 | `/sys/src/9/port` | machine-independent kernel |
 | `/sys/src/cmd` | sources of `/bin` commands |
+| `/sys/src/games` | sources of `/bin/games` |
 | `/sys/src/libc`, `/sys/include` | libc source, machine-independent headers |
 | `/amd64/include` | machine headers (`u.h`) |
 | `/sys/man` | manual; `/sys/man/INDEX` is the generated index |

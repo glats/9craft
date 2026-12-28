@@ -10,6 +10,9 @@ The key is read by the relay from an inherited descriptor of the secret file;
 it never enters the guest, an argument or the environment.  The guest holds the
 committed source, the pinned claude9 and Go, and a copy of DIR (by default a
 small synthetic C program) at /usr/glenda/project.  Nothing is copied back.
+claude9 starts with a short 9front note whose source layout comes from the
+directory map in AGENTS.md.  A :free OpenRouter model gets 60 requests,
+anything else 20 (--max-requests overrides).
 
 In the window, end a message with ^D; /quit leaves the agent, then
 /usr/glenda/check shows the diff, rebuilds, runs and lints the project.
@@ -32,8 +35,12 @@ PROVIDERS = {
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
                    "nvidia/nemotron-3.5-lightning:free", "openrouter_api_key"),
 }
-LIMITS = ["--max-requests", "20", "--max-tokens", "4096", "--max-seconds", "1800"]
+LIMITS = ["--max-tokens", "4096", "--max-seconds", "1800"]
 ENDPOINT = "http://10.0.2.100:8080/v1/chat/completions"
+
+INSTRUCTIONS = """This is 9front (Plan 9), not Unix: no find, grep -r or make. Use absolute paths; build with mk.
+To locate a program or function, your FIRST tool call is search_files with path /sys/man/INDEX (one line per page) and its name; then read_man_page that page, whose SOURCE section names the file. Do not list or search directories before that. search_files takes literal text, not regex. Source layout:
+"""
 
 PROGRAM = """#include <u.h>
 #include <libc.h>
@@ -84,6 +91,13 @@ def load(name):
         importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
+
+
+def instructions():
+    text = (CHECKOUT / "AGENTS.md").read_text()
+    table = text.split("\n## Directory map\n")[1].split("\n## ")[0]
+    rows = [row for row in table.splitlines() if row.startswith(("| `/sys/", "| `/rc/"))]
+    return INSTRUCTIONS + "\n".join(rows) + "\n"
 
 
 def check_script(goroot):
@@ -155,7 +169,8 @@ def main():
             (project / "sum.c").write_text(PROGRAM)
             (project / "mkfile").write_text(MKFILE)
         for name, text in (("go", GO.format(model=model, endpoint=ENDPOINT)),
-                           ("riostart", RIOSTART), ("check", check_script(goroot))):
+                           ("riostart", RIOSTART), ("check", check_script(goroot)),
+                           ("skill", instructions())):
             (scratch / name).write_text(text)
             (scratch / name).chmod(0o755)
         stages = [f"{claude9.source()}@{claude9.PIN}=usr/glenda/claude9",
@@ -163,9 +178,10 @@ def main():
                   f"{project}=usr/glenda/project",
                   f"{scratch}/go=usr/glenda/go",
                   f"{scratch}/check=usr/glenda/check",
+                  f"{scratch}/skill=usr/glenda/lib/claude9/skills/9front",
                   f"{scratch}/riostart=usr/glenda/bin/rc/riostart"]
         argv = [str(CHECKOUT / "boot/relay"), "--upstream", upstream, "--model", model,
-                "--vga", *LIMITS]
+                "--vga", "--max-requests", "60" if free else "20", *LIMITS]
         if free:
             argv.append("--openrouter-free")
         for stage in stages:

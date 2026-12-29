@@ -20,7 +20,7 @@ Depends on accepted Delivery 1A.
 - [x] After a session that edits, adds and deletes files, the output directory holds the guest's result and a diff that lists all three; `DIR` is byte-identical to before.
 - [x] A guest that leaves links, special files or names meant to escape cannot cause a read or write outside the output directory, and nothing from the result is executed.
 - [x] A second run does not silently overwrite an earlier result; a session that ends by timeout or error either leaves a result or says that it did not.
-- [ ] `./boot/check` passes after the user moves `gate-approved`.
+- [x] `./boot/check` passes after the user moves `gate-approved`.
 
 ## Design
 
@@ -34,4 +34,5 @@ Depends on accepted Delivery 1A.
 - L1 (2026-12-28, scope): User accepted the persistence task; implementation requested 2026-12-29 with `--project DIR` copy-back plus diff, `--out` override, hostile-copy hardening and no model cost in tests.
 - L2 (2026-12-29, tests): added `boot/test-relay` cases for hostile host trees (symlink/dir symlink, FIFO, hard link, sparse > cap, ESC/newline/space names), mode caps, entry cap, no overwrite, missing/symlink source root, agent arg/diff/path/no-result/--out behaviour, and a real contained guest that edits/adds/deletes and changes modes; `./boot/test-relay` PASS in 2m48s (no `::1` on host), covering headless and VGA containment plus the new persistence cases. A separate real contained guest with `boot/agent --project ... --display none`, fake loopback upstream, and Ctrl-a x confirmed the interactive launcher collects after QEMU exits and leaves DIR untouched.
 - L3 (2026-12-29, live OpenCode Go run): one `boot/agent --project DIR --display none` session (60-request default budget; 8 HTTP 200 relay responses) edited `sum.c`, ran `mk`, and exited via Ctrl-a x. The result directory held `6.out`, `sum.6`, `sum.c`, `mkfile`; the diff showed the `sum.c` edit and both binary build outputs; DIR was byte-identical. Key file was read only by the relay; no key printed or read by the test.
-- L4 (2026-12-29, gate): protected diff adds `boot/persist.py` to `boot/check`'s PROTECTED list and AGENTS.md; review of protected diff vs `gate-approved` and `./boot/check` remain (tag move authorized).
+- L4 (2026-12-29, gate): reviewed the protected diff vs `gate-approved`: `boot/agent`, `boot/check` (adds `boot/persist.py` to PROTECTED), `boot/persist.py`, `boot/relay`, `boot/test-relay` only; AGENTS.md lists `persist.py` as protected. Per the standing 2026-12-26 authorization, re-signed and moved `gate-approved` locally to `f836ee792d0d` (signed commit `f836ee7`); tag not pushed.
+- L5 (2026-12-29, check): `./boot/check` PASS in 206.9s with gate `f836ee792d0d`: p9lint clean on 175 changed files, rc/mk guest checks, and `boot/test` all pass. This task-file update is the only later change; protected paths still match the tag.

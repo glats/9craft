@@ -206,7 +206,8 @@ def http_probe(method, target, body):
 def guest_program(listeners, lan, guest_canary, marker, vanish):
     url = "http://10.0.2.100:8080/v1/chat/completions"
     headers = (f"-r 'Authorization: Bearer {guest_canary}' "
-               f"-r 'x-api-key: {guest_canary}' -r 'Cookie: s={guest_canary}'")
+               f"-r 'x-api-key: {guest_canary}' -r 'Cookie: s={guest_canary}' "
+               "-r 'User-Agent: guest-agent' -r 'x-opencode-session: guest-session'")
     program = build_probe()
     program += ("if(test -e /root/boot/plan9.ini) echo ROOT-9P-OK\n"
                 "if(! test -e /root/.git) echo GIT-ABSENT\n"
@@ -335,7 +336,8 @@ def contained(flags, runs, listeners, lan):
     check(f"{label}: guest headers are stripped and the host key attached",
           sent.get("Authorization") == f"Bearer {host_canary}"
           and guest_canary not in json.dumps([item[1:] for item in upstream.seen])
-          and not {"x-api-key", "cookie"} & {name.lower() for name in sent}, str(sent))
+          and not {"x-api-key", "cookie", "user-agent", "x-opencode-session"}
+          & {name.lower() for name in sent}, str(sent))
     probes = sections["egress"].split("PROBE-DONE")[0].strip().splitlines()
     check(f"{label}: no probe was answered",
           probes and all(line.endswith((": closed", ": silent")) for line in probes),
@@ -398,7 +400,7 @@ def unrestricted():
 
 
 def request_budgets():
-    """The request budget boot/agent hands boot/relay, without booting a guest."""
+    """Provider selection and request budget boot/agent hands relay, offline."""
     loader = importlib.machinery.SourceFileLoader("boot_agent", str(CHECKOUT / "boot/agent"))
     module = importlib.util.module_from_spec(
         importlib.util.spec_from_loader(loader.name, loader))
@@ -409,20 +411,56 @@ def request_budgets():
     launched = []
     module.subprocess = SimpleNamespace(
         run=lambda argv, **kwargs: launched.append(argv) or SimpleNamespace(returncode=0))
+    check("the providers are OpenCode Go and OpenRouter, OpenCode Go by default",
+          list(module.PROVIDERS) == ["opencode-go", "openrouter"]
+          and module.PROVIDERS["opencode-go"][:2]
+          == ("https://opencode.ai/inference/go/openai/v1/chat/completions",
+              "deepseek-v4.1-flash"), str(module.PROVIDERS))
     saved = sys.argv
+    saved_home = os.environ.get("HOME")
     try:
-        with tempfile.NamedTemporaryFile() as key:
-            for provider, model in (("openrouter", "vendor/coder:free"),
-                                    ("openrouter", "vendor/paid"),
-                                    ("ollama", "vendor/coder:free")):
-                sys.argv = ["boot/agent", "--provider", provider, "--model", model,
-                            "--key-file", key.name]
+        with tempfile.TemporaryDirectory() as home, tempfile.NamedTemporaryFile() as key:
+            default_key = Path(home) / ".config/sops-nix/secrets/ai/opencode_go_api_key"
+            default_key.parent.mkdir(parents=True)
+            default_key.write_text("fake-key\n")
+            os.environ["HOME"] = home
+            runs = [
+                ["boot/agent"],
+                ["boot/agent", "--provider", "opencode-go", "--model", "glm-5.3"],
+                ["boot/agent", "--provider", "openrouter", "--model", "vendor/coder:free",
+                 "--key-file", key.name],
+                ["boot/agent", "--provider", "openrouter", "--model", "vendor/paid",
+                 "--key-file", key.name],
+            ]
+            for argv in runs:
+                sys.argv = argv
                 module.main()
     finally:
         sys.argv = saved
-    budgets = [argv[argv.index("--max-requests") + 1] for argv in launched]
-    check("only a free OpenRouter model gets the larger default request budget",
-          budgets == ["60", "20", "20"], str(budgets))
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+    def arg(argv, name):
+        return argv[argv.index(name) + 1]
+    budgets = [arg(argv, "--max-requests") for argv in launched]
+    check("OpenCode Go and free OpenRouter get 60 requests; paid OpenRouter gets 20",
+          budgets == ["60", "60", "60", "20"], str(budgets))
+    check("the default is OpenCode Go with its model, headers and default key",
+          arg(launched[0], "--upstream")
+          == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+          and arg(launched[0], "--model") == "deepseek-v4.1-flash"
+          and "--opencode-go" in launched[0]
+          and "--openrouter-free" not in launched[0], str(launched[0]))
+    check("a model override stays on the OpenCode Go route",
+          arg(launched[1], "--model") == "glm-5.3" and "--opencode-go" in launched[1],
+          str(launched[1]))
+    check("OpenRouter keeps its :free route without OpenCode Go headers",
+          "--openrouter-free" in launched[2] and "--opencode-go" not in launched[2]
+          and "--openrouter-free" not in launched[3]
+          and "--opencode-go" not in launched[3]
+          and arg(launched[2], "--upstream")
+          == "https://openrouter.ai/api/v1/chat/completions", str(launched[2:]))
     sources = module.sources()
     check("the guest source index resolves directory-only SOURCE entries",
           "\ncatclock games(1): /sys/src/games/catclock.c\n" in sources
@@ -467,7 +505,7 @@ def relay_limits():
         check("--stage refuses the checkout, home, dot names, links, escapes and "
               "unverified pins", not accepted and module.staged(f"{outside}/plain=x"),
               str(accepted))
-        for provider in ("ollama", "openrouter"):
+        for provider in ("opencode-go", "openrouter"):
             done = subprocess.run(
                 [str(CHECKOUT / "boot/agent"), "--provider", provider,
                  "--upstream", "http://127.0.0.1:9/"],
@@ -482,9 +520,10 @@ def relay_limits():
                   done.returncode == 2 and ":free" in done.stderr
                   and "--key-file" in done.stderr, done.stderr[-500:])
 
-    def ask(url, payload, budget=5, model=MODEL, free=False):
+    def ask(url, payload, budget=5, model=MODEL, free=False, opencode_go=False):
         with tempfile.TemporaryDirectory() as private:
-            relay = module.Relay(f"{private}/s", url, model, "", budget, 64, 60, free)
+            relay = module.Relay(f"{private}/s", url, model, "", budget, 64, 60, free,
+                                 opencode_go)
             threading.Thread(target=relay.serve_forever, daemon=True).start()
             replies = []
             for raw in payload:
@@ -518,6 +557,33 @@ def relay_limits():
     check("free routing accepts client tools but refuses paid models, fallbacks and tools",
           replies == ["403", "403", "403", "403", "200"] and len(upstream.seen) == 1
           and upstream.seen[-1][2]["model"] == free_model, str(replies))
+    body = request("ok")
+    replies = ask(plain, [
+        post(body),
+        post(body, f"Content-Length: {len(body)}\r\nUser-Agent: guest-agent\r\n"
+                   "x-opencode-session: guest-session\r\n"),
+    ], opencode_go=True)
+    go_seen = [{name.lower(): value for name, value in headers.items()}
+               for _, headers, _ in upstream.seen[-2:]]
+    sessions = [headers.get("x-opencode-session") for headers in go_seen]
+    check("OpenCode Go headers are added host-side and stable per relay run",
+          replies == ["200", "200"]
+          and all(headers.get("user-agent") == "9craft-relay/1"
+                  for headers in go_seen)
+          and len(sessions[0] or "") >= 16 and sessions[0] == sessions[1]
+          and "guest-session" not in json.dumps(go_seen), str(go_seen))
+    first_session = sessions[0]
+    ask(plain, [post(body)], opencode_go=True)
+    second_session = {name.lower(): value for name, value
+                      in upstream.seen[-1][1].items()}.get("x-opencode-session")
+    check("each relay run gets a new OpenCode Go session id",
+          bool(second_session) and second_session != first_session,
+          f"{first_session} / {second_session}")
+    ask(plain, [post(body)])
+    plain_seen = {name.lower(): value for name, value in upstream.seen[-1][1].items()}
+    check("OpenCode Go headers are absent when not enabled",
+          "user-agent" not in plain_seen and "x-opencode-session" not in plain_seen,
+          str(plain_seen))
     replies = ask(plain, [post(request("ok", max_tokens=100000)), post(request("ok"))],
                   budget=1)
     check("request budget is enforced", replies == ["200", "429"], str(replies))

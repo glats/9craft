@@ -15,7 +15,8 @@ name inside it or on its path.  DEST is a new path in the guest tree.  Its netwo
 restrict=on with two forwards: the root 9P channel of boot/exec, and
 10.0.2.100:8080, which reaches a relay that accepts only
 POST /v1/chat/completions, discards every guest header and calls the one
-upstream URL.  The API key, read from --key-fd, stays in this host process.
+upstream URL (adding OpenCode Go's client headers when enabled).  The API key,
+read from --key-fd, stays in this host process.
 boot/exec itself is unchanged.
 
 With a program the exit status is that of boot/exec.  Without one the serial
@@ -30,6 +31,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -48,6 +50,7 @@ CHECKOUT = Path(__file__).resolve().parent.parent
 GUEST_ADDRESS = "10.0.2.100:8080"
 GUEST_PATH = "/v1/chat/completions"
 SOCKET_ENV = "P9CRAFT_RELAY_SOCK"
+USER_AGENT = "9craft-relay/1"
 RUNTIME = ("amd64/9pc64", "amd64/init", "amd64/bin", "amd64/lib", "acme/bin/amd64")
 KEEP_ENV = ("PATH", "HOME", "LANG", "TERM", "DISPLAY", "WAYLAND_DISPLAY",
             "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "P9CRAFT_RUN_DIR")
@@ -109,7 +112,7 @@ class Relay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
     def __init__(self, path, upstream, model, key, max_requests, max_tokens,
-                 max_seconds, openrouter_free=False):
+                 max_seconds, openrouter_free=False, opencode_go=False):
         url = urllib.parse.urlsplit(upstream)
         loopback = url.hostname in ("127.0.0.1", "::1", "localhost")
         if (url.scheme != "https" and not (url.scheme == "http" and loopback)) \
@@ -122,6 +125,8 @@ class Relay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.model = model
         self.key = key
         self.openrouter_free = openrouter_free
+        self.opencode_go = opencode_go
+        self.session = secrets.token_hex(16)
         self.remaining = max_requests
         self.max_tokens = max_tokens
         self.deadline = time.monotonic() + max_seconds
@@ -218,6 +223,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.refuse(429, "request budget spent")
         headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
+        if self.server.opencode_go:
+            headers["User-Agent"] = USER_AGENT
+            headers["x-opencode-session"] = self.server.session
         if self.server.key:
             headers["Authorization"] = "Bearer " + self.server.key
         upstream = self.server.upstream()
@@ -416,6 +424,8 @@ def main():
     parser.add_argument("--model", help="the one model a request may name")
     parser.add_argument("--openrouter-free", action="store_true",
                         help="require a :free model and block fallbacks and paid extensions")
+    parser.add_argument("--opencode-go", action="store_true",
+                        help="add OpenCode Go client headers to upstream requests")
     parser.add_argument("--key-fd", type=int, help="read the API key from this descriptor")
     parser.add_argument("--max-requests", type=int, default=40)
     parser.add_argument("--max-tokens", type=int, default=8192,
@@ -432,7 +442,8 @@ def main():
     parser.add_argument("script", nargs="?", help="rc program; '-' reads standard input")
     args = parser.parse_args()
     if bool(args.upstream) != bool(args.model) \
-            or (args.key_fd is not None or args.openrouter_free) and not args.upstream:
+            or (args.key_fd is not None or args.openrouter_free or args.opencode_go) \
+            and not args.upstream:
         parser.error("--upstream and --model go together, and a key needs them")
     program = sys.stdin.read() if args.script == "-" else args.script
     if program is not None and not program.endswith("\n"):
@@ -461,7 +472,7 @@ def main():
             try:
                 relay = Relay(os.environ[SOCKET_ENV], args.upstream, args.model, key,
                               args.max_requests, args.max_tokens, args.max_seconds,
-                              args.openrouter_free)
+                              args.openrouter_free, args.opencode_go)
             except ValueError as error:
                 raise SystemExit(f"boot/relay: {error}")
             threading.Thread(target=relay.serve_forever, daemon=True).start()

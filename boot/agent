@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Start an interactive claude9 session in a contained 9front guest.
 
-Usage: boot/agent [--provider {ollama,openrouter}] [--model NAME] [options]
+Usage: boot/agent [--provider {opencode-go,openrouter}] [--model NAME] [options]
 
-claude9 runs in a rio window against Ollama Cloud by default. Use
---provider openrouter for a free model; its default key requires a :free model.
-Free endpoints may log prompts, so do not send private code.
+claude9 runs in a rio window against OpenCode Go by default
+(deepseek-v4.1-flash). Use --provider openrouter for a free model; its default
+key requires a :free model.  Free endpoints may log prompts, so do not send
+private code.  OpenCode Go's DeepSeek models need the workspace's Privacy
+settings to allow the Global region; a refusal is reported on the host.
 The key is read by the relay from an inherited descriptor of the secret file;
 it never enters the guest, an argument or the environment.  The guest holds the
 committed source, the pinned claude9 and Go, and a copy of DIR (by default a
 small synthetic C program) at /usr/glenda/project.  Nothing is copied back.
 claude9 starts with a short 9front note whose source layout comes from the
 directory map in AGENTS.md, plus a /sys/man/SOURCES index mapping manual-page
-names to source files.  A :free OpenRouter model gets 60 requests, anything
-else 20 (--max-requests overrides).
+names to source files.  OpenCode Go and a :free OpenRouter model get 60
+requests, other OpenRouter models 20 (--max-requests overrides).
 
 In the window, end a message with ^D; /quit leaves the agent, then
 /usr/glenda/check shows the diff, rebuilds, runs and lints the project.
@@ -31,8 +33,8 @@ from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 PROVIDERS = {
-    "ollama": ("https://ollama.com/v1/chat/completions",
-               "deepseek-v4.1-flash", "ollama_api_key"),
+    "opencode-go": ("https://opencode.ai/inference/go/openai/v1/chat/completions",
+                    "deepseek-v4.1-flash", "opencode_go_api_key"),
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
                    "nvidia/nemotron-3.5-lightning:free", "openrouter_api_key"),
 }
@@ -183,11 +185,11 @@ echo '--- end'
 
 def main():
     parser = argparse.ArgumentParser(
-        usage="%(prog)s [--provider {ollama,openrouter}] [--model NAME] "
+        usage="%(prog)s [--provider {opencode-go,openrouter}] [--model NAME] "
               "[--project DIR] [--key-file FILE] [boot/relay options]",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False)
-    parser.add_argument("--provider", choices=PROVIDERS, default="ollama")
+    parser.add_argument("--provider", choices=PROVIDERS, default="opencode-go")
     parser.add_argument("--model", help="model override for the selected provider")
     parser.add_argument("--project", help="directory outside the checkout to work on")
     parser.add_argument("--upstream", help="custom URL; requires its own --key-file")
@@ -201,6 +203,7 @@ def main():
     if args.key_file is None and upstream != default_url:
         parser.error("another --upstream needs its own --key-file; "
                      f"the default {args.provider} key stays with its provider")
+    opencode_go = upstream == PROVIDERS["opencode-go"][0]
     openrouter = upstream == PROVIDERS["openrouter"][0]
     free = openrouter and model.partition(":")[2] == "free"
     if openrouter and not free and args.key_file is None:
@@ -232,7 +235,9 @@ def main():
                   f"{scratch}/sources=sys/man/SOURCES",
                   f"{scratch}/riostart=usr/glenda/bin/rc/riostart"]
         argv = [str(CHECKOUT / "boot/relay"), "--upstream", upstream, "--model", model,
-                "--vga", "--max-requests", "60" if free else "20", *LIMITS]
+                "--vga", "--max-requests", "60" if opencode_go or free else "20", *LIMITS]
+        if opencode_go:
+            argv.append("--opencode-go")
         if free:
             argv.append("--openrouter-free")
         for stage in stages:

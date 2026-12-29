@@ -49,7 +49,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 1A (Stage 2A) — Shortest Path to a Native Plan 9 Agent (`rog`)
 
-- Status: native `claude9` slice verified (T1–T5) with a free OpenRouter model; T6 reopened 2026-12-28 (the user's catclock run failed) and a source-index/prompt fix landed, with 1 of 3 required live sessions passing before OpenRouter's free-models-per-day quota returned HTTP 429; Acme/`vtwin` terminal integration and `/n/llm` (deliverables 2–3) are not implemented; final acceptance of 1A is the user's call and not yet recorded. A native `rio` session edited and built the fixture; the independent guest build, execution, lint and `./boot/check` passed. See `tasks/delivery-1a-native-agent.md` L21–L27.
+- Status: native `claude9` slice verified (T1–T5) with a free OpenRouter model; T6 reopened 2026-12-28 after the user's catclock run failed, the source-index/prompt fix landed, and after the user replaced Ollama with OpenCode Go `deepseek-v4.1-flash` as the default provider, all three required fresh catclock sessions plus the edit/build/lint session passed on OpenCode Go (17 requests, no errors; L28–L29); Acme/`vtwin` terminal integration and `/n/llm` (deliverables 2–3) are not implemented; final acceptance of 1A is the user's call and not yet recorded. A native `rio` session edited and built the fixture; the independent guest build, execution, lint and `./boot/check` passed. See `tasks/delivery-1a-native-agent.md` L21–L29.
 - Dependencies: Delivery 0.
 - Deliverables:
   1. Native Go bootstrap (`boot/getgo` + `ramfs` caches) and `p9lint` running natively inside 9front (without requiring GNU `git` or `.git`).

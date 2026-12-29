@@ -2,6 +2,7 @@
 """Start an interactive claude9 session in a contained 9front guest.
 
 Usage: boot/agent [--provider {opencode-go,openrouter}] [--model NAME] [options]
+       boot/agent --project DIR [--out NEW_DIR] ...
 
 claude9 runs in a rio window against OpenCode Go by default
 (deepseek-v4.1-flash). Use --provider openrouter for a free model; its default
@@ -10,8 +11,21 @@ private code.  OpenCode Go's DeepSeek models need the workspace's Privacy
 settings to allow the Global region; a refusal is reported on the host.
 The key is read by the relay from an inherited descriptor of the secret file;
 it never enters the guest, an argument or the environment.  The guest holds the
-committed source, the pinned claude9 and Go, and a copy of DIR (by default a
-small synthetic C program) at /usr/glenda/project.  Nothing is copied back.
+committed source, the pinned claude9 and Go, and a copy of DIR (or a small
+synthetic C program by default) at /usr/glenda/project.
+
+With --project DIR, when the guest exits the project is copied from the
+disposable tree into a new host directory outside DIR and the checkout:
+${XDG_STATE_HOME:-$HOME/.local/state}/9craft/results/TIMESTAMP by default, or
+--out DIR.  The result directory holds project/ (the guest's tree) and diff/
+(the unified diff against DIR); both paths are printed, and the original DIR
+is never modified.  The copy never follows links, accepts only regular files
+and directories, strips execute bits unless the same path was executable in
+DIR, caps size and entry count, and reports anything skipped.  The diff is
+built with Python difflib, not Git, and terminal control characters are
+escaped; binaries and build outputs are copied as regular files and shown as
+binaries in the diff.  The default synthetic project is not copied back.
+A second run never overwrites an earlier result.
 claude9 starts with a short 9front note whose source layout comes from the
 directory map in AGENTS.md, plus a /sys/man/SOURCES index mapping manual-page
 names to source files.  OpenCode Go and a :free OpenRouter model get 60
@@ -186,15 +200,34 @@ echo '--- end'
 def main():
     parser = argparse.ArgumentParser(
         usage="%(prog)s [--provider {opencode-go,openrouter}] [--model NAME] "
-              "[--project DIR] [--key-file FILE] [boot/relay options]",
+              "[--project DIR] [--out DIR] [--key-file FILE] [boot/relay options]",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False)
     parser.add_argument("--provider", choices=PROVIDERS, default="opencode-go")
     parser.add_argument("--model", help="model override for the selected provider")
-    parser.add_argument("--project", help="directory outside the checkout to work on")
+    parser.add_argument("--project",
+                        help="directory outside the checkout to work on; its result "
+                             "and diff are copied back on exit")
+    parser.add_argument("--out",
+                        help="new directory for the result copy and diff "
+                             "(default: XDG state results/TIMESTAMP)")
     parser.add_argument("--upstream", help="custom URL; requires its own --key-file")
     parser.add_argument("--key-file", type=Path)
     args, extra = parser.parse_known_args()
+    if args.out and not args.project:
+        parser.error("--out needs --project DIR")
+    if args.project is not None:
+        project_resolved = Path(args.project).expanduser().resolve()
+        if args.out is not None:
+            out_dir = Path(os.path.abspath(os.path.expanduser(args.out)))
+            if os.path.lexists(out_dir):
+                parser.error(f"--out {out_dir} already exists; results never overwrite")
+            out_resolved = out_dir.resolve()
+            if out_resolved == project_resolved \
+                    or out_resolved.is_relative_to(project_resolved):
+                parser.error("--out must be outside the project directory")
+            if out_resolved.is_relative_to(CHECKOUT):
+                parser.error("--out must be outside the checkout")
     default_url, default_model, key_name = PROVIDERS[args.provider]
     upstream = default_url if args.upstream is None else args.upstream
     model = default_model if args.model is None else args.model
@@ -242,10 +275,62 @@ def main():
             argv.append("--openrouter-free")
         for stage in stages:
             argv += ["--stage", stage]
+        persist = load("persist.py") if args.project is not None else None
+        original = (Path(args.project).expanduser().resolve()
+                    if args.project is not None else None)
         key = os.open(key_file, os.O_RDONLY)
+        result_root = None
         try:
-            return subprocess.run(
-                argv + ["--key-fd", str(key)] + extra, pass_fds=(key,)).returncode
+            if persist is not None:
+                try:
+                    result_root = persist.create_result_dir(args.out)
+                except OSError as error:
+                    print(f"boot/agent: cannot create result directory: {error}",
+                          file=sys.stderr)
+                    return 2
+                argv += ["--collect", f"usr/glenda/project={result_root / 'project'}",
+                         "--collect-base", str(original)]
+            try:
+                code = subprocess.run(
+                    argv + ["--key-fd", str(key)] + extra,
+                    pass_fds=(key,)).returncode
+            except BaseException:
+                if result_root is not None:
+                    try:
+                        result_root.rmdir()
+                    except OSError:
+                        pass
+                raise
+            if result_root is not None:
+                result = result_root / "project"
+                diff = result_root / "diff"
+                if not result.is_symlink() and result.is_dir():
+                    try:
+                        skipped = persist.write_diff(original, result, diff)
+                    except OSError as error:
+                        print(f"boot/agent: diff failed: {error}", file=sys.stderr)
+                        print(f"result: {result}")
+                        if code == 0:
+                            code = 1
+                    else:
+                        for rel, reason in skipped:
+                            print(f"boot/agent: diff skipped {persist.display_rel(rel)}: "
+                                  f"{reason}", file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code != 0:
+                            print(f"boot/agent: session ended with status {code}; "
+                                  "saved the result so far", file=sys.stderr)
+                else:
+                    try:
+                        result_root.rmdir()
+                    except OSError:
+                        pass
+                    print("boot/agent: no result saved: the session left nothing "
+                          "to collect", file=sys.stderr)
+                    if code == 0:
+                        code = 1
+            return code
         finally:
             os.close(key)
 

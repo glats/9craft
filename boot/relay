@@ -19,6 +19,14 @@ upstream URL (adding OpenCode Go's client headers when enabled).  The API key,
 read from --key-fd, stays in this host process.
 boot/exec itself is unchanged.
 
+--collect GUEST_PATH=HOST_DIR copies one guest subtree into a new host
+directory after QEMU has exited and before the disposable tree is dropped.
+Only regular single-link files and directories are copied, links are never
+followed, modes are rebuilt (executable bits only where --collect-base DIR
+allows the same path), sizes and entries are capped, and every skipped entry
+is reported on stderr.  The destination must not exist and must be outside the
+checkout.
+
 With a program the exit status is that of boot/exec.  Without one the serial
 console is interactive (quit with Ctrl-a x); --vga adds a screen running rio.
 """
@@ -288,6 +296,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.note(200, f"relayed {total} bytes")
 
 
+def load_persist():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("boot_persist",
+                                                  str(CHECKOUT / "boot/persist.py"))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+persist = load_persist()
+
+
+def collect_spec(spec, base):
+    """Validate --collect and --collect-base before booting anything."""
+    guest, sep, host = spec.partition("=")
+    parts = guest.split("/")
+    if not sep or not guest or not host or guest.startswith("/") \
+            or any(part in ("", ".", "..") for part in parts):
+        raise SystemExit(f"boot/relay: --collect {spec}: want GUEST_PATH=HOST_DIR")
+    destination = Path(os.path.expanduser(host))
+    if os.path.lexists(destination):
+        raise SystemExit(f"boot/relay: --collect {spec}: destination exists")
+    if not destination.parent.is_dir():
+        raise SystemExit(f"boot/relay: --collect {spec}: parent directory missing")
+    resolved = destination.parent.resolve() / destination.name
+    if resolved == CHECKOUT or resolved.is_relative_to(CHECKOUT):
+        raise SystemExit(f"boot/relay: --collect {spec}: destination inside checkout")
+    base_path = None
+    if base is not None:
+        base_path = Path(os.path.expanduser(base)).resolve()
+        if not base_path.is_dir():
+            raise SystemExit(f"boot/relay: --collect-base {base}: not a directory")
+        if resolved == base_path or resolved.is_relative_to(base_path):
+            raise SystemExit(f"boot/relay: --collect {spec}: destination inside "
+                             "the original directory")
+    return tuple(parts), resolved, base_path
+
+
+def collect_result(run_dir, spec):
+    parts, destination, base = spec
+    try:
+        report = persist.collect(run_dir.joinpath(*parts), destination, base)
+    except OSError as error:
+        print(f"boot/relay: collect failed: {error}", file=sys.stderr, flush=True)
+        return False
+    print(f"boot/relay: collected {report.files} file(s), {report.bytes} byte(s), "
+          f"{report.dirs} directory(ies) into {destination}",
+          file=sys.stderr, flush=True)
+    for rel, reason in report.skipped:
+        print(f"boot/relay: skipped {persist.display_rel(rel)}: {reason}",
+              file=sys.stderr, flush=True)
+    return True
+
+
 def load_exec():
     sys.dont_write_bytecode = True
     loader = importlib.machinery.SourceFileLoader("boot_exec", str(CHECKOUT / "boot/exec"))
@@ -434,6 +497,10 @@ def main():
                         help="relay lifetime")
     parser.add_argument("--stage", action="append", default=[], metavar="SRC[@PIN]=DEST",
                         help="copy one named outside source into the guest tree")
+    parser.add_argument("--collect", metavar="GUEST=HOST_DIR",
+                        help="after QEMU exits, copy one guest subtree into a new host dir")
+    parser.add_argument("--collect-base", metavar="DIR",
+                        help="original directory whose executable bits cap --collect")
     parser.add_argument("--vga", action="store_true", help="give the guest a screen")
     parser.add_argument("--display", help="QEMU -display value for --vga")
     parser.add_argument("--tcg", action="store_true", help="run without KVM")
@@ -448,6 +515,9 @@ def main():
     program = sys.stdin.read() if args.script == "-" else args.script
     if program is not None and not program.endswith("\n"):
         program += "\n"
+    if args.collect_base and not args.collect:
+        parser.error("--collect-base needs --collect")
+    collect = collect_spec(args.collect, args.collect_base) if args.collect else None
 
     key = ""
     if args.key_fd is not None:
@@ -479,13 +549,26 @@ def main():
         run_dir, lock, nonce = guest.claim()
         log = guest.RUNS / f"{nonce}.log"
         try:
-            if program is None:
-                env = dict(os.environ, P9CRAFT_ROOT=str(run_dir), P9CRAFT_LOG=str(log))
-                return subprocess.run(guest.qemu_argv(run_dir, args.tcg),
-                                      cwd=CHECKOUT, env=env).returncode
-            if args.vga:
-                (run_dir / "usr/glenda/lib/profile").write_text(SERIAL_PROFILE)
-            return guest.run(run_dir, log, program, args.timeout, args.tcg)
+            status = 2
+            failure = None
+            try:
+                if program is None:
+                    env = dict(os.environ, P9CRAFT_ROOT=str(run_dir),
+                               P9CRAFT_LOG=str(log))
+                    status = subprocess.run(guest.qemu_argv(run_dir, args.tcg),
+                                            cwd=CHECKOUT, env=env).returncode
+                else:
+                    if args.vga:
+                        (run_dir / "usr/glenda/lib/profile").write_text(SERIAL_PROFILE)
+                    status = guest.run(run_dir, log, program, args.timeout, args.tcg)
+            except BaseException as error:
+                failure = error
+            if collect is not None and not collect_result(run_dir, collect):
+                if failure is None:
+                    status = 2
+            if failure is not None:
+                raise failure
+            return status
         finally:
             if relay:
                 relay.shutdown()

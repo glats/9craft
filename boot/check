@@ -81,6 +81,7 @@ PROTECTED = (
     "boot/mkdirs",
     "boot/u9fs",
     "boot/agent",
+    "boot/persist.py",
     "boot/relay",
     "boot/test-relay",
     "boot/test-claude9",

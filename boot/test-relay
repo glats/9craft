@@ -423,6 +423,12 @@ def request_budgets():
     budgets = [argv[argv.index("--max-requests") + 1] for argv in launched]
     check("only a free OpenRouter model gets the larger default request budget",
           budgets == ["60", "20", "20"], str(budgets))
+    sources = module.sources()
+    check("the guest source index resolves directory-only SOURCE entries",
+          "\ncatclock games(1): /sys/src/games/catclock.c\n" in sources
+          and "\ncb cb(1): /sys/src/cmd/cb/cb.c\n" in sources,
+          str([row for row in sources.splitlines()
+               if row.startswith(("catclock ", "cb "))]))
 
 
 def relay_limits():

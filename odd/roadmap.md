@@ -37,7 +37,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 0.5 — Upstream release sync
 
-- Status: implemented, awaiting user review; tasks and evidence in `tasks/delivery-05-upstream-sync.md`.
+- Status: accepted 2026-12-28; the `boot/sync` push and pull-request path stays untested until a new release. Tasks and evidence in `tasks/delivery-05-upstream-sync.md`.
 - Dependencies: Delivery 0 (needs `./boot/check`).
 - Deliverables:
   1. Weekly GitHub Action on `glats/9craft` comparing the latest official 9front release with the `release_id` recorded in `boot/iso.pin`, opening a single issue when a newer one appears (updating an open sync issue instead of filing duplicates).
@@ -49,7 +49,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 1A (Stage 2A) — Shortest Path to a Native Plan 9 Agent (`rog`)
 
-- Status: native `claude9` slice verified (T1–T5) with a free OpenRouter model; T6 reopened 2026-12-28 after the user's catclock run failed, the source-index/prompt fix landed, and after the user replaced Ollama with OpenCode Go `deepseek-v4.1-flash` as the default provider, all three required fresh catclock sessions plus the edit/build/lint session passed on OpenCode Go (17 requests, no errors; L28–L29); Acme/`vtwin` terminal integration and `/n/llm` (deliverables 2–3) are not implemented; final acceptance of 1A is the user's call and not yet recorded. A native `rio` session edited and built the fixture; the independent guest build, execution, lint and `./boot/check` passed. See `tasks/delivery-1a-native-agent.md` L21–L29.
+- Status: accepted 2026-12-28, with Acme/`vtwin` integration and `/n/llm` (deliverables 2–3) deferred. Native `claude9` slice verified (T1–T5) with a free OpenRouter model; T6 reopened 2026-12-28 after the user's catclock run failed, the source-index/prompt fix landed, and after the user replaced Ollama with OpenCode Go `deepseek-v4.1-flash` as the default provider, all three required fresh catclock sessions plus the edit/build/lint session passed on OpenCode Go (17 requests, no errors; L28–L29). A native `rio` session edited and built the fixture; the independent guest build, execution, lint and `./boot/check` passed. See `tasks/delivery-1a-native-agent.md` L21–L29.
 - Dependencies: Delivery 0.
 - Deliverables:
   1. Native Go bootstrap (`boot/getgo` + `ramfs` caches) and `p9lint` running natively inside 9front (without requiring GNU `git` or `.git`).
@@ -60,7 +60,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 1B (Stage 2B) — Hackable OS Enhancements and Opt-In Packages (`rog`)
 
-- Status: T1–T4 done; `./boot/check --full` passed (commit `e61aabf8c8`). D3 skip, D4 defer; D5/D6 and remaining deliverables remain deferred. See `tasks/delivery-1b-os-enhancements.md`.
+- Status: accepted 2026-12-28; deferred items stay deferred. T1–T4 done, T5 and T6 skipped; `./boot/check --full` passed (commit `e61aabf8c8`). D3 skip, D4 defer; D5/D6 and remaining deliverables remain deferred. See `tasks/delivery-1b-os-enhancements.md`.
 - Dependencies: Delivery 0.
 - Prerequisite before `6c` / `libc` / `/sys/include` changes: extend `./boot/check --full` to rebuild `6c`, `libc`, and dependent userland targets (not just `9pc64` and touched directories).
 - Deliverables:
@@ -71,7 +71,7 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Delivery 2 (Stage 3) — Dedicated Bare-Metal Machine on `thinkcentre` and Daily Use
 
-- Status: named, unexpanded until Delivery 1A and 1B are accepted.
+- Status: named, not yet expanded.
 - Dependencies: Delivery 1A, Delivery 1B.
 - Deliverables:
   1. Reproducible bootable ISO / installation image built directly from `9craft`'s own kernel (`9pc64`) and userland.
@@ -82,5 +82,6 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 
 ### Open notes
 
+- Approved, not started (2026-12-28): `boot/agent --project DIR` leaves its result as a host-side copy with a diff for review, never touching the original; see `tasks/agent-persist.md`.
 - Delivery 2 must decide how `sysupdate` on the installed machine tracks this fork, since `rc/bin/sysupdate` pulls official 9front. Recommended: point it at `glats/9craft`; 9front changes still enter through `rog` (Delivery 0.5).
 - Done (2026-12-26): `boot/qemu -vga -home <dir>` loads the user's personal home (`glats/plan9home`) from a state directory outside this repository, invisible to `boot/exec`; see `tasks/personal-home.md`.

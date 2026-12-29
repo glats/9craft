@@ -16,6 +16,8 @@ usage: boot/qemu [-vga [-home dir]] [-root dir] [-m memory] [-smp cpus] [-tcg]
 Boot amd64 9front with the served tree as root over 9P.  Defaults: serial
 console, 2G RAM, 2 CPUs, KVM when accessible, this checkout as the tree.
 Exit the serial console with Ctrl-a x.
+-vga gives the guest an emulated absolute USB tablet pointer, so QEMU never
+grabs the host mouse.
 -home serves a personal 9front home as /usr/glenda, copied without .git into
 ${XDG_STATE_HOME:-$HOME/.local/state}/9craft/home; guest edits persist there,
 and neither the tree nor dir is written.
@@ -92,13 +94,15 @@ fi
 export P9CRAFT_ROOT=$root
 network='user,id=net0,guestfwd=tcp:10.0.2.1:564-cmd:boot/u9fs/serve'
 graphics=(-display none)
+pointer=()
 append='console=0 baud=115200 vgasize=text'
 if $vga; then
 	graphics=(-vga std)
+	pointer=(-device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0)
 	append='console=0 baud=115200 monitor=vesa vgasize=1280x800x32 mouseport=ps2intellimouse'
 fi
 qemu=(qemu-system-x86_64 "${accel[@]}" -m "$mem" -smp "$smp" \
-	"${graphics[@]}" -serial mon:stdio \
+	"${graphics[@]}" "${pointer[@]}" -serial mon:stdio \
 	-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56 \
 	-netdev "$network" -kernel "$kernel" -initrd "$ini" -append "$append" "$@")
 [[ -n $home ]] || exec "${qemu[@]}"

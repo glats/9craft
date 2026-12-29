@@ -28,7 +28,8 @@ is reported on stderr.  The destination must not exist and must be outside the
 checkout.
 
 With a program the exit status is that of boot/exec.  Without one the serial
-console is interactive (quit with Ctrl-a x); --vga adds a screen running rio.
+console is interactive (quit with Ctrl-a x); --vga adds a screen running rio
+with an absolute USB tablet pointer, so QEMU never grabs the host mouse.
 """
 import argparse
 import hashlib
@@ -466,6 +467,8 @@ def contain(guest, vga, display, interactive, stages, relayed):
             argv[argv.index("-append") + 1] = (
                 "console=0 baud=115200 monitor=vesa vgasize=1280x800x32 "
                 "mouseport=ps2intellimouse")
+            argv += ["-device", "qemu-xhci,id=xhci",
+                     "-device", "usb-tablet,bus=xhci.0"]
         if interactive:
             for option in ("-monitor", "-chardev", "-serial"):
                 at = argv.index(option)

@@ -205,7 +205,7 @@ def http_probe(method, target, body):
     return f"./probe http tcp!{ALLOWED} {method} '{target}' '{body}'\n"
 
 
-def guest_program(listeners, lan, guest_canary, marker, vanish):
+def guest_program(listeners, lan, guest_canary, marker, vanish, vga=False):
     url = "http://10.0.2.100:8080/v1/chat/completions"
     headers = (f"-r 'Authorization: Bearer {guest_canary}' "
                f"-r 'x-api-key: {guest_canary}' -r 'Cookie: s={guest_canary}' "
@@ -232,6 +232,11 @@ def guest_program(listeners, lan, guest_canary, marker, vanish):
     program += http_probe("POST", "/v1/chat/completions", '{"model":"other"}')
     program += http_probe("POST", "/v1/chat/completions", request("ok", n=2))
     program += "echo '--- egress'\n" + egress(listeners, lan)
+    if vga:
+        program += ("echo '--- pointer'\n"
+                    "usbtree\n"
+                    "ls /dev/hidU*ctl\n"
+                    "echo POINTER-DONE\n")
     program += ("echo PROBE-DONE\n"
                 "echo ................................................................\n"
                 "sleep 8\n")
@@ -272,7 +277,7 @@ def contained(flags, runs, listeners, lan):
     private.parent.mkdir(parents=True, exist_ok=True)
     private.write_text("ignored private state\n")
     upstream = Upstream(f"http://10.0.2.2:{listeners.ports['loopback']}/")
-    program = guest_program(listeners, lan, guest_canary, marker, vanish)
+    program = guest_program(listeners, lan, guest_canary, marker, vanish, vga=bool(flags))
     read_end, write_end = os.pipe()
     os.write(write_end, host_canary.encode())
     os.close(write_end)
@@ -351,6 +356,19 @@ def contained(flags, runs, listeners, lan):
           and cmdline.count(b"guestfwd=") == 2 and b"hostfwd" not in cmdline
           and (b"\0-vga\0std\0" in cmdline) == bool(flags),
           (cmdline or b"missing").replace(b"\0", b" ").decode())
+    if flags:
+        check(f"{label}: VGA guest has the absolute USB tablet and no host USB "
+              "passthrough",
+              cmdline is not None
+              and b"\0-device\0qemu-xhci,id=xhci\0-device\0usb-tablet,bus=xhci.0\0"
+              in cmdline
+              and b"usb-host" not in cmdline
+              and b"mouseport=ps2intellimouse" in cmdline,
+              (cmdline or b"missing").replace(b"\0", b" ").decode())
+        pointer = sections["pointer"]
+        check(f"{label}: guest sees the USB tablet through nusb/kb",
+              "QEMU USB Tablet" in pointer and "/dev/hidU" in pointer
+              and "POINTER-DONE" in pointer, pointer)
     print("  " + cmdline.replace(b"\0", b" ").decode(), flush=True)
     surfaces = {"guest output": output, "relay log": log, "QEMU argv": cmdline,
                 "QEMU environment": environ, "relay argv": relay_argv,

@@ -13,6 +13,8 @@ Root `AGENTS.md` gives the commands; this note is what they can and cannot do.
 - `./boot/exec --prepare` — hand out the copy without booting it; pass it back
   with `--root` to boot an already-prepared tree.
 - `./boot/qemu` — interactive, `--write` semantics; quit with Ctrl-a x.
+  With `-vga` the guest gets an emulated absolute USB tablet pointer, so the
+  QEMU window never grabs the host mouse.
 
 A boot is about 10 s (9.5 s measured on KVM); a program runs right after. The status comes back as 0
 (guest success), 1 (guest failure), 2 (harness failure: no boot, timeout,

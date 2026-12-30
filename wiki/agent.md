@@ -39,6 +39,28 @@ llm < /usr/glenda/project/sum.c
 
 `llm` asks one question in a fresh read-only session over `/n/llm` (`claude9fs`), prints only the final answer to standard output ending in one newline, sends tool progress to standard error, and hangs the session up afterwards. With a question in the arguments and a terminal on standard input, it does not wait for input; a pipe or redirected file is added to the question. The model can read files with its tools, but every approval is denied automatically, so a call cannot wait on an approval prompt and cannot write files. On a provider or relay error, `llm` writes the error to standard error and exits non-zero. Use `claudetalk` for file edits; `llm` is for questions and filtering standard input.
 
+## Plumbing text to the model
+
+From either shell after `/quit`, send a plumb message explicitly addressed to the `llm` port. The message data becomes standard input for the same one-shot `llm` filter:
+
+```sh
+echo 'explain this function' | plumb -i -d llm
+cat /usr/glenda/project/sum.c | plumb -i -d llm
+plumb -i -d llm < /usr/glenda/project/sum.c
+```
+
+The plumber's rule starts `/usr/glenda/bin/rc/llmplumb` on the first explicit message; it keeps `/mnt/plumb/llm` open and reads each message's data as input (never as shell syntax), runs `llm` over `/n/llm`, and opens a new scrolling `rio` window labelled `llm`. The window shows tool progress, the answer, or any provider error, then stays open with an `rc` prompt; close it with the window menu when done. From an Acme window, selecting code and executing `>plumb -i -d llm` in its tag uses the same path, and the reply appears in the new `rio` window rather than Acme's `+Errors`. Only messages whose destination is explicitly set to `llm` use this rule; ordinary file, URL, man-page and Acme plumbing keep their existing rules and never call the model on their own. The user confirmed this workflow in a real guest session on 2026-12-30: from the after-`/quit` shell, `plumb -i -d llm` opened the new `rio` window, showed a Spanish answer about `tee`, and returned the `rc` prompt.
+
+## Asking a question from Acme
+
+After `/quit`, leave the guest agent and start Acme from the shell:
+
+```sh
+window -scroll acme
+```
+
+Open a project file in Acme, then select the code you want to ask about with the left mouse button. In that file window's tag, type `>llm explain this code`. Select the full command and middle-button drag across it to execute it. Acme's `+Errors` window shows both tool progress and the answer; the selected source stays in place and is not replaced. The user confirmed this workflow, including keyboard input, with Mac/FreeRDP.
+
 ## Keyboard layout
 
 The graphical guest (`./boot/agent` and `./boot/qemu -vga`) loads the Latin American map `/sys/lib/kbmap/la` at boot, before `rio` or the agent starts. Because `/dev/kbmap` belongs to the guest's single `kbdfs` and is shared by all windows, the layout applies to the agent window, the plain `rc` shell left after `/quit`, and new `rio` windows.

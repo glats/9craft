@@ -40,7 +40,11 @@ to the question and `llm < file` asks about standard input.  Only the final
 answer goes to standard output, ending in one newline; tool progress goes to
 standard error, a non-nil exit status reports an error on standard error, and
 each call uses and hangs up a fresh read-only session; writing files and
-editing belong to claudetalk.
+editing belong to claudetalk.  Explicitly plumbing text to the `llm` port,
+for example `cat file | plumb -i -d llm` or `echo 'question' | plumb -i -d llm`,
+asks the same one-shot filter about the plumb message data and opens a
+scrolling rio result window that stays open with a shell.  Ordinary plumbing
+actions are unchanged.
 The graphical guest loads the Latin American keyboard layout
 (/sys/lib/kbmap/la) at boot, before the agent window starts, so it applies
 to the agent, the plain shell after /quit and new rio windows.  --kbmap NAME
@@ -321,6 +325,121 @@ def llm_script(model, endpoint):
     return LLM.replace("@MODEL@", model).replace("@ENDPOINT@", endpoint)
 
 
+LLMPLUMB = r"""#!/bin/rc
+rfork e
+if(~ $#* 2 && ~ $1 -show){
+	msg=$2
+	echo -n llm > /dev/label >[2]/dev/null
+	if(! test -f $msg){
+		echo 'llm plumbing: input message is gone' >[1=2]
+		exec rc -i
+	}
+	@{
+		rfork e
+		llm < $msg
+	}
+	rm -f $msg
+	exec rc -i
+}
+if(~ $#* 2 && ~ $1 -serve){
+	lock=$2
+	seq=0
+	keep=1
+	fn cleanup {
+		if(test -f $lock/pid){
+			cur=`{cat $lock/pid}
+			if(~ $cur $pid){
+				rm -f $lock/pid
+				rmdir $lock >[2]/dev/null
+			}
+		}
+	}
+	fn sigexit { cleanup }
+	fn sigint sighup sigterm { cleanup; exit interrupted }
+	{
+		while(~ $keep 1){
+			read >/dev/null
+			if(! ~ $status '')
+				exit ''
+			read >/dev/null
+			if(! ~ $status '')
+				exit ''
+			read >/dev/null
+			if(! ~ $status '')
+				exit ''
+			read >/dev/null
+			if(! ~ $status '')
+				exit ''
+			read >/dev/null
+			if(! ~ $status '')
+				exit ''
+			n=`{read}
+			if(! ~ $#n 1 || ! ~ $n [0-9]*)
+				exit read
+			if(~ $n *[~0-9]*)
+				exit read
+			seq=`{echo $seq | awk '{print $1+1}'}
+			msg=/tmp/llmplumb.$pid.$seq
+			read -c $n > $msg
+			if(! ~ $status '' || ! test -f $msg){
+				rm -f $msg
+				exit read
+			}
+			size=`{wc -c < $msg}
+			if(! ~ $#size 1 || ! ~ $size $n){
+				rm -f $msg
+				exit read
+			}
+			window -scroll -cd /usr/glenda /usr/glenda/bin/rc/llmplumb -show $msg >[2]/dev/null
+			if(! ~ $status ''){
+				rm -f $msg
+				exit window
+			}
+		}
+	} < /mnt/plumb/llm
+	exit ''
+}
+if(! ~ $#* 0)
+	exit usage
+lock=/tmp/llmplumb.lock
+reap=/tmp/llmplumb.reap
+if(! mkdir $lock >[2]/dev/null){
+	if(! test -f $lock/pid)
+		exit lock
+	old=`{cat $lock/pid}
+	if(! ~ $#old 1 || test -d /proc/$old)
+		exit lock
+	if(! mkdir $reap >[2]/dev/null)
+		exit lock
+	if(test -f $lock/pid){
+		old=`{cat $lock/pid}
+		if(! ~ $#old 1 || test -d /proc/$old){
+			rmdir $reap >[2]/dev/null
+			exit lock
+		}
+		rm -f $lock/pid
+		rmdir $lock >[2]/dev/null
+	}
+	rmdir $reap >[2]/dev/null
+	if(! mkdir $lock >[2]/dev/null)
+		exit lock
+}
+echo $pid > $lock/pid
+exec /usr/glenda/bin/rc/llmplumb -serve $lock >[2]/dev/null
+"""
+
+PLUMB_RULE = """type is text
+dst is llm
+plumb to llm
+plumb client /usr/glenda/bin/rc/llmplumb
+"""
+
+
+def plumbing_script():
+    base = (CHECKOUT / "sys/lib/dist/usr/glenda/lib/plumbing").read_text()
+    return base.rstrip("\n") + "\n\n" + PLUMB_RULE
+
+
 def load(name):
     sys.dont_write_bytecode = True
     loader = importlib.machinery.SourceFileLoader(name, str(CHECKOUT / "boot" / name))
@@ -484,6 +603,7 @@ def main():
             (project / "mkfile").write_text(MKFILE)
         for name, text in (("go", GO.format(model=model, endpoint=ENDPOINT)),
                            ("llm", llm_script(model, ENDPOINT)),
+                           ("llmplumb", LLMPLUMB), ("plumbing", plumbing_script()),
                            ("riostart", RIOSTART), ("check", check_script(goroot)),
                            ("skill", instructions()), ("sources", sources())):
             (scratch / name).write_text(text)
@@ -493,6 +613,8 @@ def main():
                   f"{project}=usr/glenda/project",
                   f"{scratch}/go=usr/glenda/go",
                   f"{scratch}/llm=usr/glenda/bin/rc/llm",
+                  f"{scratch}/llmplumb=usr/glenda/bin/rc/llmplumb",
+                  f"{scratch}/plumbing=usr/glenda/lib/plumbing",
                   f"{scratch}/check=usr/glenda/check",
                   f"{scratch}/skill=usr/glenda/lib/claude9/skills/9front",
                   f"{scratch}/sources=sys/man/SOURCES",

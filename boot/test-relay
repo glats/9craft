@@ -186,9 +186,15 @@ class LlmAnswer(http.server.BaseHTTPRequestHandler):
                                   "contents": "outside\n"})}}]})
             self.event(finish_reason="tool_calls")
         else:
-            answer = next((f"{name}-ANSWER\n" for name in
-                           ("ARGS", "PIPE", "FILE", "TOOL", "READ")
-                           if name in prompt), "OK\n")
+            special = next((name for name in
+                            ("PLUMB-ONE", "PLUMB-TWO", "PLUMB-URL", "PLUMB-FILE")
+                            if name in prompt), None)
+            if special is not None:
+                answer = f"{special}-ANSWER\n"
+            else:
+                answer = next((f"{name}-ANSWER\n" for name in
+                               ("ARGS", "PIPE", "FILE", "TOOL", "READ", "PLUMB")
+                               if name in prompt), "OK\n")
             self.event(delta={"content": answer})
             self.event(finish_reason="stop")
         self.wfile.write(b"data: [DONE]\n\n")
@@ -546,6 +552,11 @@ def request_budgets():
           and arg(launched[0], "--model") == "deepseek-v4.1-flash"
           and "--opencode-go" in launched[0]
           and "--openrouter-free" not in launched[0], str(launched[0]))
+    check("boot/agent stages the explicit llm plumb client and plumbing rules",
+          all(any(part.endswith("=usr/glenda/bin/rc/llmplumb") for part in argv)
+              and any(part.endswith("=usr/glenda/lib/plumbing") for part in argv)
+              for argv in launched),
+          str([part for part in launched[0] if "plumb" in part]))
     check("a model override stays on the OpenCode Go route",
           arg(launched[1], "--model") == "glm-5.3" and "--opencode-go" in launched[1],
           str(launched[1]))
@@ -1297,6 +1308,265 @@ echo '--- end'
           str(pipe_requests[:1])[:800])
 
 
+def plumb_guest():
+    """Explicit plumbing to llm: lifetime, precedence, data, windows, errors."""
+    agent = load_boot("agent")
+    claude9 = load_boot("test-claude9")
+    stub = LlmStub()
+    success_prompt = (
+        "PLUMB-ONE explain this selection:\n"
+        "second line $(echo injected) `echo injected` ; echo injected > /tmp/plumb-injected\n"
+        "third line \"double\" 'single' * ? [glob] {brace} | & < >\n"
+    )
+    second_prompt = "PLUMB-TWO second message\n"
+    url_prompt = "https://plumb.invalid/PLUMB-URL\n"
+    file_prompt = "/tmp/plumb-file-PLUMB-FILE\n"
+    with tempfile.TemporaryDirectory(prefix="9craft-plumb-") as scratch:
+        scratch = Path(scratch)
+        skill = scratch / "skill"
+        skill.write_text(agent.instructions())
+        llm = scratch / "llm"
+        llm.write_text(agent.llm_script(MODEL, agent.ENDPOINT))
+        llm.chmod(0o755)
+        llmplumb = scratch / "llmplumb"
+        llmplumb.write_text(agent.LLMPLUMB)
+        llmplumb.chmod(0o755)
+        plumbing = scratch / "plumbing"
+        plumbing.write_text(agent.plumbing_script())
+        plumbing.chmod(0o644)
+        program = """#!/bin/rc
+font=/lib/font/bit/vga/unicode.font
+cd /usr/glenda/claude9 && mk claude9fs >/dev/null || exit build
+webfs
+/usr/glenda/claude9/claude9fs -s claude -m /mnt/claude -P openai -M stub-model -K /usr/glenda/lib/claude9/skills >[2]/dev/null
+i=0
+while(! test -f /mnt/claude/clone){
+	sleep 0.1
+	i=`{echo $i | awk '{print $1+1}'}
+	if(test $i -gt 100)
+		exit noserver
+}
+fn waitpat {
+	pat=$1
+	found=0
+	i=0
+	while(~ $found 0 && test $i -lt 100){
+		for(id in `{ls /tmp/r/wsys >[2]/dev/null}){
+			win=/tmp/r/wsys/$id
+			if(! test -e $win/text)
+				win=$id
+			if(test -e $win/text)
+				if(grep $pat $win/text >/dev/null >[2=1])
+					found=1
+		}
+		if(~ $found 0){
+			sleep 0.2
+			i=`{echo $i | awk '{print $1+1}'}
+		}
+	}
+	if(~ $found 1)
+		echo yes
+	if not
+		echo no
+}
+fn dumpwindows {
+	for(id in `{ls /tmp/r/wsys >[2]/dev/null}){
+		win=/tmp/r/wsys/$id
+		if(! test -e $win/text)
+			win=$id
+		if(test -e $win/text){
+			echo window-begin $win
+			cat $win/text
+			echo window-end
+		}
+	}
+}
+echo '--- ready'
+plumber
+if(~ $status '')
+	echo plumber-ok
+if not
+	echo plumber-fail $status
+rio -i '' &
+i=0
+while(! test -s /env/wsys){
+	sleep 0.1
+	i=`{echo $i | awk '{print $1+1}'}
+	if(test $i -gt 100)
+		exit norio
+}
+echo wsys `{cat /env/wsys}
+mkdir -p /tmp/r
+mount `{cat /env/wsys} /tmp/r none
+echo '--- normal'
+echo -n 'Local echo NORMAL-PLUMB' | plumb -i
+if(~ $status '')
+	echo normal-ok
+if not
+	echo normal-fail $status
+sleep 0.5
+echo normal-windows-begin
+ls /tmp/r/wsys >[2]/dev/null
+echo normal-windows-end
+echo '--- pair'
+cat > /tmp/plumb.one <<'ENDPROMPT'
+PLUMB-ONE explain this selection:
+second line $(echo injected) `echo injected` ; echo injected > /tmp/plumb-injected
+third line "double" 'single' * ? [glob] {brace} | & < >
+ENDPROMPT
+cat > /tmp/plumb.two <<'ENDPROMPT'
+PLUMB-TWO second message
+ENDPROMPT
+echo input-bytes `{wc -c < /tmp/plumb.one}
+@{
+	cat /tmp/plumb.one | plumb -i -d llm
+	if(~ $status '')
+		echo ok > /tmp/plumb.one.status
+	if not
+		echo fail $status > /tmp/plumb.one.status
+} &
+p1=$apid
+@{
+	cat /tmp/plumb.two | plumb -i -d llm
+	if(~ $status '')
+		echo ok > /tmp/plumb.two.status
+	if not
+		echo fail $status > /tmp/plumb.two.status
+} &
+p2=$apid
+wait $p1
+wait $p2
+echo plumb-one `{cat /tmp/plumb.one.status}
+echo plumb-two `{cat /tmp/plumb.two.status}
+one=`{waitpat PLUMB-ONE-ANSWER}
+two=`{waitpat PLUMB-TWO-ANSWER}
+echo pair-one $one
+echo pair-two $two
+if(test -e /tmp/plumb-injected)
+	echo injected yes
+if not
+	echo injected no
+echo '--- windows1'
+dumpwindows
+echo '--- routes'
+echo 'https://plumb.invalid/PLUMB-URL' | plumb -i -d llm
+if(~ $status '')
+	echo url-ok
+if not
+	echo url-fail $status
+echo file > /tmp/plumb-file-PLUMB-FILE
+echo '/tmp/plumb-file-PLUMB-FILE' | plumb -i -d llm
+if(~ $status '')
+	echo file-ok
+if not
+	echo file-fail $status
+url=`{waitpat PLUMB-URL-ANSWER}
+file=`{waitpat PLUMB-FILE-ANSWER}
+echo route-url $url
+echo route-file $file
+echo '--- windows2'
+dumpwindows
+echo '--- fail'
+echo 'PLUMB FAIL request' | plumb -i -d llm
+if(~ $status '')
+	echo fail-ok
+if not
+	echo fail-fail $status
+bad=`{waitpat 'upstream status 401'}
+echo error-visible $bad
+echo '--- windows3'
+dumpwindows
+echo '--- end'
+"""
+        stages = [f"{claude9.source()}@{claude9.PIN}=usr/glenda/claude9",
+                  f"{skill}=usr/glenda/lib/claude9/skills/9front",
+                  f"{llm}=usr/glenda/bin/rc/llm",
+                  f"{llmplumb}=usr/glenda/bin/rc/llmplumb",
+                  f"{plumbing}=usr/glenda/lib/plumbing"]
+        argv = [str(RELAY), "--upstream",
+                f"http://127.0.0.1:{stub.server_port}/v1/chat/completions",
+                "--model", MODEL, "--timeout", "180", "--vga"]
+        for stage in stages:
+            argv += ["--stage", stage]
+        done = subprocess.run(argv + ["--", program], capture_output=True,
+                              text=True)
+        stub.shutdown()
+        stub.server_close()
+    text = done.stdout.replace("\r", "")
+    sections = dict(part.split("\n", 1)
+                    for part in text.split("--- ")[1:] if "\n" in part)
+    def parse_windows(section):
+        return [part.split("window-end", 1)[0]
+                for part in section.split("window-begin ")[1:]]
+    check("plumb guest: all commands ran", done.returncode == 0
+          and "--- end" in text,
+          f"{done.returncode}\n{text[-5000:]}\n{done.stderr[-2000:]}")
+    check("plumb guest: server, plumber and rio started with the configured plumbing",
+          "plumber-ok" in sections["ready"], sections["ready"])
+    check("plumb guest: rio assigned a workspace",
+          "wsys /srv/rio." in sections["ready"], sections["ready"])
+    normal = sections["normal"]
+    normal_windows = normal.split("normal-windows-begin\n", 1)[1].split(
+        "normal-windows-end", 1)[0].strip()
+    check("plumb guest: ordinary plumbing matches its existing rule and opens no window",
+          "normal-ok" in normal and not normal_windows
+          and "NORMAL-PLUMB" in normal, normal)
+    pair = sections["pair"]
+    check("plumb guest: two back-to-back explicit prompts were accepted",
+          "plumb-one ok" in pair and "plumb-two ok" in pair
+          and "pair-one yes" in pair and "pair-two yes" in pair
+          and "injected no" in pair, pair)
+    w1 = parse_windows(sections["windows1"])
+    one_windows = [w for w in w1 if "PLUMB-ONE-ANSWER" in w]
+    two_windows = [w for w in w1 if "PLUMB-TWO-ANSWER" in w]
+    check("plumb guest: each back-to-back prompt gets exactly one own result window",
+          len(w1) == 2 and len(one_windows) == 1 and len(two_windows) == 1
+          and "PLUMB-TWO-ANSWER" not in one_windows[0]
+          and "PLUMB-ONE-ANSWER" not in two_windows[0], sections["windows1"])
+    routes = sections["routes"]
+    check("plumb guest: explicit URL-shaped and file-shaped messages go to llm",
+          "url-ok" in routes and "file-ok" in routes
+          and "route-url yes" in routes and "route-file yes" in routes, routes)
+    w2 = parse_windows(sections["windows2"])
+    url_windows = [w for w in w2 if "PLUMB-URL-ANSWER" in w]
+    file_windows = [w for w in w2 if "PLUMB-FILE-ANSWER" in w]
+    check("plumb guest: URL/file-shaped prompts use llm windows only, without normal routes",
+          len(w2) == 4 and len(url_windows) == 1 and len(file_windows) == 1
+          and sum("PLUMB-ONE-ANSWER" in w for w in w2) == 1
+          and sum("PLUMB-TWO-ANSWER" in w for w in w2) == 1,
+          sections["windows2"])
+    fail = sections["fail"]
+    w3 = parse_windows(sections["windows3"])
+    check("plumb guest: provider error is visible in the result window",
+          "fail-ok" in fail and "error-visible yes" in fail
+          and "upstream status 401" in sections["windows3"]
+          and len(w3) == 5
+          and all("/tmp/llmplumb.lock" not in w for w in w3),
+          fail + "\n" + sections["windows3"])
+    contents = []
+    for _, body in stub.seen:
+        messages = body["messages"]
+        at = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        contents.append(messages[at]["content"])
+    expected = [success_prompt.rstrip("\n"), second_prompt.rstrip("\n"),
+                url_prompt.rstrip("\n"), file_prompt.rstrip("\n"),
+                "PLUMB FAIL request"]
+    check("plumb guest: each explicit prompt reached the model exactly once and "
+          "boot/normal plumbing made no request",
+          len(stub.seen) == 5 and sorted(contents) == sorted(expected),
+          f"{len(stub.seen)} requests: {contents!r}")
+    input_bytes = int(pair.split("input-bytes ", 1)[1].split("\n", 1)[0])
+    check("plumb guest: multiline prompt boundary and data reached the model intact",
+          input_bytes == len(success_prompt.encode()),
+          f"bytes={input_bytes}")
+    check("plumb guest: no secret header reached the local stub",
+          all(not (name.lower() in ("authorization", "proxy-authorization")
+                   and value.strip())
+              for headers, _ in stub.seen
+              for name, value in headers.items()),
+          str([headers for headers, _ in stub.seen]))
+
+
 def main():
     if sys.argv[1:] == ["--control"]:
         return unrestricted()
@@ -1325,13 +1595,14 @@ def main():
         persistence_agent()
         persistence_guest(runs)
         llm_guest()
+        plumb_guest()
         kbmap_guest()
         control(listeners, lan)
         for flags in ((), ("--vga",)):
             contained(flags, runs, listeners, lan)
     finally:
         shutil.rmtree(runs, ignore_errors=True)
-    print("PASS: restricted guest, one relay route, no canary leak, persistence, llm, kbmap",
+    print("PASS: restricted guest, one relay route, no canary leak, persistence, llm, plumb, kbmap",
           flush=True)
 
 

@@ -1182,11 +1182,17 @@ if(~ $status '')
 if not
 	echo file-fail $status
 echo '--- read'
-llm 'READ test' </dev/null
+llm 'READ test' </dev/null > /tmp/read.out >[2]/tmp/read.err
 if(~ $status '')
 	echo read-ok
 if not
 	echo read-fail $status
+echo read-stdout-begin
+cat /tmp/read.out
+echo read-stdout-end
+echo read-stderr-begin
+cat /tmp/read.err
+echo read-stderr-end
 echo '--- tool'
 llm 'TOOL test' </dev/null
 if(~ $status '')
@@ -1249,10 +1255,16 @@ echo '--- end'
     check("llm redirected stdin asks about the file and prints the answer",
           "FILE-ANSWER" in sections["file"] and "file-ok" in sections["file"],
           sections["file"])
+    read = sections["read"]
+    read_stdout = read.split("read-stdout-begin\n", 1)[1].split(
+        "read-stdout-end\n", 1)[0]
+    read_stderr = read.split("read-stderr-begin\n", 1)[1].split(
+        "read-stderr-end\n", 1)[0]
     check("llm read_file tool reaches the model with the file contents",
-          "READ-ANSWER" in sections["read"] and "read-ok" in sections["read"]
+          read_stdout == "READ-ANSWER\n" and "read-ok" in read
+          and "[running read_file /usr/glenda/project/sum.c]" in read_stderr
           and any("READ-MARKER" in json.dumps(body) for _, body in stub.seen),
-          sections["read"])
+          f"stdout={read_stdout!r} stderr={read_stderr!r}\n{read}")
     check("llm write outside the project is denied, not left behind, and "
           "the answer continues",
           "TOOL-ANSWER" in sections["tool"] and "tool-ok" in sections["tool"]

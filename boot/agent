@@ -36,10 +36,11 @@ In the window, end a message with ^D; /quit leaves the agent, then
 After /quit the same window is a plain rc shell, and another rio window
 gets its own shell; in either one `llm 'question'` asks the same model
 one question over /n/llm, `cat file | llm 'explain'` adds standard input
-to the question and `llm < file` asks about standard input.  The answer
-goes to standard output, a non-nil exit status reports an error on standard
-error, and each call uses and hangs up a fresh read-only session; writing
-files and editing belong to claudetalk.
+to the question and `llm < file` asks about standard input.  Only the final
+answer goes to standard output, ending in one newline; tool progress goes to
+standard error, a non-nil exit status reports an error on standard error, and
+each call uses and hangs up a fresh read-only session; writing files and
+editing belong to claudetalk.
 The graphical guest loads the Latin American keyboard layout
 (/sys/lib/kbmap/la) at boot, before the agent window starts, so it applies
 to the agent, the plain shell after /quit and new rio windows.  --kbmap NAME
@@ -113,7 +114,7 @@ RIOSTART = """#!/bin/rc
 window -scroll -r 0 0 1280 800 /usr/glenda/go
 """
 
-LLM = """#!/bin/rc
+LLM = r"""#!/bin/rc
 # llm - ask the configured model one question over /n/llm
 # usage: llm 'question'
 #        cat file | llm 'explain'
@@ -241,7 +242,7 @@ fn approver {
 approver &
 okpid=$apid
 
-cat $sess/stream &
+awk 'substr($0, 1, 9) == "[running " { print; fflush() }' $sess/stream >[1=2] &
 streampid=$apid
 failed=0
 if(cat $prompt > $sess/prompt >[2]/dev/null)
@@ -263,6 +264,50 @@ if(test -s $errf){
 if(~ $failed 1)
 	if(! test -s $errf)
 		echo 'llm: request failed' >[1=2]
+if(~ $failed 0)
+	awk '
+function finish(){
+	if(role == "")
+		return
+	n--
+	m = ""
+	for(i = 1; i <= n; i++){
+		if(i > 1)
+			m = m "\n"
+		m = m line[i]
+	}
+	if(role == "user"){
+		if(m == "Continue."){
+			cont = 1
+		}else{
+			cont = 0
+			have = 0
+		}
+	}else if(role == "assistant"){
+		if(cont && have)
+			ans = ans "\n" m
+		else
+			ans = m
+		have = 1
+	}
+	role = ""
+	n = 0
+}
+$0 == "[user]" || $0 == "[assistant]" {
+	finish()
+	role = substr($0, 2, length($0) - 2)
+	next
+}
+{
+	line[++n] = $0
+}
+END {
+	finish()
+	while(length(ans) > 0 && substr(ans, length(ans), 1) == "\n")
+		ans = substr(ans, 1, length(ans) - 1)
+	printf "%s\n", ans
+}
+' $sess/conv
 
 cleanup
 if(~ $failed 1)

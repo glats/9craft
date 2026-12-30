@@ -38,3 +38,19 @@ llm < /usr/glenda/project/sum.c
 ```
 
 `llm` asks one question in a fresh read-only session over `/n/llm` (`claude9fs`), prints the answer to standard output, and hangs the session up afterwards. With a question in the arguments and a terminal on standard input, it does not wait for input; a pipe or redirected file is added to the question. The model can read files with its tools, but every approval is denied automatically, so a call cannot wait on an approval prompt and cannot write files. On a provider or relay error, `llm` writes the error to standard error and exits non-zero. Use `claudetalk` for file edits; `llm` is for questions and filtering standard input.
+
+## Keyboard layout
+
+The graphical guest (`./boot/agent` and `./boot/qemu -vga`) loads the Latin American map `/sys/lib/kbmap/la` at boot, before `rio` or the agent starts. Because `/dev/kbmap` belongs to the guest's single `kbdfs` and is shared by all windows, the layout applies to the agent window, the plain `rc` shell left after `/quit`, and new `rio` windows.
+
+The map is an overlay on the default US map: the key where a US keyboard has `;` types `ñ`, the `=` key types `¿` (Shift: `¡`), and `AltGr`+`q` types `@` (`AltGr` is the right Alt key; its layer also gives `|`, `~`, `[`, `]`, `{`, `}`, `\`, etc.).
+
+To choose another layout, pass a file name from `/sys/lib/kbmap` (for example `de`, `es`, or `colemak`):
+
+```sh
+./boot/agent --kbmap es
+```
+
+The default is `la`; `--kbmap us` loads nothing and keeps the default US layout. `./boot/qemu -vga` has the same default and accepts `-kbmap NAME`; the layout is set on the guest kernel command line, so it does not touch a personal `-home` directory. A wrong or missing name is refused before QEMU starts.
+
+Accents are typed with 9front's compose key, not a dead key: the left `Alt` key is compose (`sys/man/6/keyboard`), followed by a sequence from `/lib/keyboard`. For example, press and release left `Alt`, then `'` (on the Latin American map this is the key left of `¿`), then `a` to get `á`; the table lists `'a` for `á` (`00E1`), and `Alt` `x` `e` `1` `;` types the same rune by hexadecimal value. The right `Alt` (`AltGr`) selects the map's `altgr` layer instead and is not compose. See `sys/src/cmd/aux/kbdfs/kbdfs.c` (`runeproc`) and `sys/src/cmd/aux/kbdfs/mklatin.c`.

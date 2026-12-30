@@ -11,13 +11,16 @@ cd -- "$checkout"
 
 usage() {
 	cat <<'EOF'
-usage: boot/qemu [-vga [-home dir]] [-root dir] [-m memory] [-smp cpus] [-tcg]
-                 [-kernel file] [-ini file] [-- qemu-options...]
+usage: boot/qemu [-vga [-home dir]] [-kbmap name] [-root dir] [-m memory]
+                 [-smp cpus] [-tcg] [-kernel file] [-ini file] [-- qemu-options...]
 Boot amd64 9front with the served tree as root over 9P.  Defaults: serial
 console, 2G RAM, 2 CPUs, KVM when accessible, this checkout as the tree.
 Exit the serial console with Ctrl-a x.
 -vga gives the guest an emulated absolute USB tablet pointer, so QEMU never
-grabs the host mouse.
+grabs the host mouse; it also loads /sys/lib/kbmap/la at boot.
+-kbmap name selects another map from /sys/lib/kbmap (us keeps the default US
+layout and loads nothing).  The map is applied by the boot console before the
+profile runs and applies to every window; it never touches -home.
 -home serves a personal 9front home as /usr/glenda, copied without .git into
 ${XDG_STATE_HOME:-$HOME/.local/state}/9craft/home; guest edits persist there,
 and neither the tree nor dir is written.
@@ -32,6 +35,8 @@ home=
 mem=2G
 smp=2
 vga=false
+kbmap=
+kbmap_given=false
 accel=(-accel tcg)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 	accel=(-accel kvm -cpu host,migratable=off)
@@ -41,7 +46,7 @@ while (($#)); do
 	-h|--help) usage; exit 0 ;;
 	-vga) vga=true; shift ;;
 	-tcg) accel=(-accel tcg); shift ;;
-	-root|-home|-kernel|-ini|-m|-smp)
+	-root|-home|-kernel|-ini|-m|-smp|-kbmap)
 		(($# >= 2)) || die "$1 requires a value"
 		case $1 in
 		-root) root=$2 ;;
@@ -50,6 +55,7 @@ while (($#)); do
 		-ini) ini=$2 ;;
 		-m) mem=$2 ;;
 		-smp) smp=$2 ;;
+		-kbmap) kbmap=$2; kbmap_given=true ;;
 		esac
 		shift 2 ;;
 	--) shift; break ;;
@@ -64,6 +70,20 @@ command -v qemu-system-x86_64 >/dev/null || die 'install qemu-system-x86_64'
 [[ -f $kernel ]] || die "missing kernel: $kernel; run boot/getbin"
 [[ -x $root/amd64/bin/rc ]] || die "missing runtime in $root; run boot/getbin"
 [[ -f $ini ]] || die "missing configuration: $ini"
+if $vga && ! $kbmap_given; then
+	kbmap=la
+fi
+if $kbmap_given && [[ -z $kbmap ]]; then
+	die '-kbmap requires a name'
+fi
+if [[ -n $kbmap ]]; then
+	[[ $kbmap =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "invalid -kbmap name: $kbmap"
+	map=$root/sys/lib/kbmap/$kbmap
+	[[ -f $map && ! -L $map ]] || die "no such keyboard map: $kbmap (in $root/sys/lib/kbmap)"
+	if [[ $kbmap == us ]]; then
+		kbmap=
+	fi
+fi
 if [[ -n $home ]]; then
 	$vga || die '-home needs -vga: a personal lib/profile has no serial-console case'
 	home=$(cd -- "$home" && pwd -P) || die "no such home: $home"
@@ -100,6 +120,9 @@ if $vga; then
 	graphics=(-vga std)
 	pointer=(-device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0)
 	append='console=0 baud=115200 monitor=vesa vgasize=1280x800x32 mouseport=ps2intellimouse'
+fi
+if [[ -n $kbmap ]]; then
+	append+=" kbmap=$kbmap"
 fi
 qemu=(qemu-system-x86_64 "${accel[@]}" -m "$mem" -smp "$smp" \
 	"${graphics[@]}" "${pointer[@]}" -serial mon:stdio \

@@ -30,6 +30,8 @@ checkout.
 With a program the exit status is that of boot/exec.  Without one the serial
 console is interactive (quit with Ctrl-a x); --vga adds a screen running rio
 with an absolute USB tablet pointer, so QEMU never grabs the host mouse.
+--kbmap NAME loads /sys/lib/kbmap/NAME at boot through kbdfs (default la with
+--vga; us loads nothing and keeps the default US layout).
 """
 import argparse
 import hashlib
@@ -446,7 +448,17 @@ def sanitized_copy(destination, stages):
                              f"{path.relative_to(destination)}")
 
 
-def contain(guest, vga, display, interactive, stages, relayed):
+def kbmap_spec(value):
+    """Validate a kbmap name against the maps tracked in sys/lib/kbmap."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value):
+        raise SystemExit(f"boot/relay: invalid --kbmap: {value}")
+    path = CHECKOUT / "sys/lib/kbmap" / value
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"boot/relay: no such kbmap: {value} (in sys/lib/kbmap)")
+    return value
+
+
+def contain(guest, vga, display, interactive, stages, relayed, kbmap=None):
     """Make boot/exec build the sanitized tree and the contained QEMU argv."""
     base = guest.qemu_argv
     connector = f"{shlex.quote(str(Path(__file__).resolve()))} --connect"
@@ -464,11 +476,15 @@ def contain(guest, vga, display, interactive, stages, relayed):
                 shown = ["-display", "none"]
             at = argv.index("-display")
             argv[at:at + 2] = shown + ["-vga", "std"]
-            argv[argv.index("-append") + 1] = (
-                "console=0 baud=115200 monitor=vesa vgasize=1280x800x32 "
-                "mouseport=ps2intellimouse")
+            cmdline = ("console=0 baud=115200 monitor=vesa vgasize=1280x800x32 "
+                       "mouseport=ps2intellimouse")
+            if kbmap:
+                cmdline += f" kbmap={kbmap}"
+            argv[argv.index("-append") + 1] = cmdline
             argv += ["-device", "qemu-xhci,id=xhci",
                      "-device", "usb-tablet,bus=xhci.0"]
+        elif kbmap:
+            argv[argv.index("-append") + 1] += f" kbmap={kbmap}"
         if interactive:
             for option in ("-monitor", "-chardev", "-serial"):
                 at = argv.index(option)
@@ -505,6 +521,9 @@ def main():
     parser.add_argument("--collect-base", metavar="DIR",
                         help="original directory whose executable bits cap --collect")
     parser.add_argument("--vga", action="store_true", help="give the guest a screen")
+    parser.add_argument("--kbmap", metavar="NAME",
+                        help="keyboard map from sys/lib/kbmap to load at boot "
+                             "(default: la with --vga; us loads nothing)")
     parser.add_argument("--display", help="QEMU -display value for --vga")
     parser.add_argument("--tcg", action="store_true", help="run without KVM")
     parser.add_argument("--timeout", type=float, default=300,
@@ -534,8 +553,14 @@ def main():
     if not (CHECKOUT / "boot/u9fs/u9fs").exists():
         subprocess.run(["make", "-s", "-C", str(CHECKOUT / "boot/u9fs")], check=True)
     stages = [staged(spec) for spec in args.stage]
+    kbmap = args.kbmap if args.kbmap is not None else ("la" if args.vga else None)
+    if kbmap is not None:
+        kbmap = kbmap_spec(kbmap)
+        if kbmap == "us":
+            kbmap = None
     guest = load_exec()
-    contain(guest, args.vga, args.display, program is None, stages, bool(args.upstream))
+    contain(guest, args.vga, args.display, program is None, stages,
+            bool(args.upstream), kbmap=kbmap)
     guest.RUNS.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="9craft-relay-") as private:

@@ -40,6 +40,11 @@ to the question and `llm < file` asks about standard input.  The answer
 goes to standard output, a non-nil exit status reports an error on standard
 error, and each call uses and hangs up a fresh read-only session; writing
 files and editing belong to claudetalk.
+The graphical guest loads the Latin American keyboard layout
+(/sys/lib/kbmap/la) at boot, before the agent window starts, so it applies
+to the agent, the plain shell after /quit and new rio windows.  --kbmap NAME
+selects another file in /sys/lib/kbmap; --kbmap us loads nothing and keeps the
+default US layout.
 The QEMU window uses an absolute USB tablet pointer, so it never grabs the
 host mouse.  Close with Ctrl-a x in the launching terminal.
 """
@@ -370,11 +375,15 @@ echo '--- end'
 def main():
     parser = argparse.ArgumentParser(
         usage="%(prog)s [--provider {opencode-go,openrouter}] [--model NAME] "
-              "[--project DIR] [--out DIR] [--key-file FILE] [boot/relay options]",
+              "[--kbmap NAME] [--project DIR] [--out DIR] [--key-file FILE] "
+              "[boot/relay options]",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False)
     parser.add_argument("--provider", choices=PROVIDERS, default="opencode-go")
     parser.add_argument("--model", help="model override for the selected provider")
+    parser.add_argument("--kbmap", default="la", metavar="NAME",
+                        help="keyboard layout from sys/lib/kbmap for the graphical "
+                             "guest (default: la; us keeps the US layout)")
     parser.add_argument("--project",
                         help="directory outside the checkout to work on; its result "
                              "and diff are copied back on exit")
@@ -403,6 +412,10 @@ def main():
     model = default_model if args.model is None else args.model
     if not re.fullmatch(r"[a-zA-Z0-9_.~:/-]+", model):
         parser.error("invalid --model name")
+    kbmap = CHECKOUT / "sys/lib/kbmap" / args.kbmap
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", args.kbmap) \
+            or kbmap.is_symlink() or not kbmap.is_file():
+        parser.error(f"invalid --kbmap: {args.kbmap} (choose a file in sys/lib/kbmap)")
     if args.key_file is None and upstream != default_url:
         parser.error("another --upstream needs its own --key-file; "
                      f"the default {args.provider} key stays with its provider")
@@ -440,7 +453,8 @@ def main():
                   f"{scratch}/sources=sys/man/SOURCES",
                   f"{scratch}/riostart=usr/glenda/bin/rc/riostart"]
         argv = [str(CHECKOUT / "boot/relay"), "--upstream", upstream, "--model", model,
-                "--vga", "--max-requests", "60" if opencode_go or free else "20", *LIMITS]
+                "--kbmap", args.kbmap, "--vga",
+                "--max-requests", "60" if opencode_go or free else "20", *LIMITS]
         if opencode_go:
             argv.append("--opencode-go")
         if free:

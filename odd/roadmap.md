@@ -83,5 +83,6 @@ Vision: build `9craft`, a personal, hackable fork of 9front (Plan 9 from Bell La
 ### Open notes
 
 - Done (2026-12-29): `boot/agent --project DIR` (or `--out NEW`) copies the guest's result and diff into a new host directory under `~/.local/state/9craft/results/` (or `$XDG_STATE_HOME`), never touching `DIR`; see `tasks/agent-persist.md`.
+- Done (2026-12-30): the agent guest's `llm` rc command asks one question over `/n/llm` (`claude9fs`) from the after-`/quit` shell or a second `rio` window; see `tasks/delivery-1a-native-agent.md` L31.
 - Delivery 2 must decide how `sysupdate` on the installed machine tracks this fork, since `rc/bin/sysupdate` pulls official 9front. Recommended: point it at `glats/9craft`; 9front changes still enter through `rog` (Delivery 0.5).
 - Done (2026-12-26): `boot/qemu -vga -home <dir>` loads the user's personal home (`glats/plan9home`) from a state directory outside this repository, invisible to `boot/exec`; see `tasks/personal-home.md`.

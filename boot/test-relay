@@ -128,6 +128,73 @@ class Listeners:
             server.sendto(b"LEAK\n", peer)
 
 
+
+class LlmStub(http.server.ThreadingHTTPServer):
+    """Scripted local provider for the llm command tests."""
+
+    def __init__(self):
+        self.seen = []
+        super().__init__(("127.0.0.1", 0), LlmAnswer)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+class LlmAnswer(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def event(self, **choice):
+        chunk = {"choices": [{"index": 0, "finish_reason": None, "delta": {},
+                              **choice}]}
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.flush()
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append((dict(self.headers), body))
+        messages = body["messages"]
+        at = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        prompt = json.dumps(messages[at]["content"])
+        turn = messages[at + 1:]
+        if "FAIL" in prompt:
+            reply = json.dumps({"error": "stub provider refused"}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        answered = any(m.get("role") == "assistant" for m in turn)
+        tool = next((name for name in ("READ", "TOOL") if name in prompt), None)
+        if tool == "READ" and not answered:
+            self.event(delta={"content": "Reading.\n"})
+            self.event(delta={"tool_calls": [{
+                "index": 0, "id": "call_read", "type": "function",
+                "function": {"name": "read_file",
+                             "arguments": json.dumps(
+                                 {"path": "/usr/glenda/project/sum.c"})}}]})
+            self.event(finish_reason="tool_calls")
+        elif tool == "TOOL" and not answered:
+            self.event(delta={"content": "Writing.\n"})
+            self.event(delta={"tool_calls": [{
+                "index": 0, "id": "call_write", "type": "function",
+                "function": {"name": "create_file",
+                             "arguments": json.dumps(
+                                 {"path": "/usr/glenda/outside.c",
+                                  "contents": "outside\n"})}}]})
+            self.event(finish_reason="tool_calls")
+        else:
+            answer = next((f"{name}-ANSWER\n" for name in
+                           ("ARGS", "PIPE", "FILE", "TOOL", "READ")
+                           if name in prompt), "OK\n")
+            self.event(delta={"content": answer})
+            self.event(finish_reason="stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
 class Upstream(http.server.ThreadingHTTPServer):
     """The provider stub: records what arrives and tries to leak the key back."""
 
@@ -981,6 +1048,155 @@ def persistence_guest(runs):
               f"{done.returncode}\n{done.stderr[-2000:]}\n{list(runs.iterdir())}")
 
 
+
+def llm_guest():
+    """The guest llm filter: arguments, stdin, tools, errors and cleanup."""
+    agent = load_boot("agent")
+    claude9 = load_boot("test-claude9")
+    stub = LlmStub()
+    with tempfile.TemporaryDirectory(prefix="9craft-llm-") as scratch:
+        scratch = Path(scratch)
+        project = scratch / "project"
+        project.mkdir()
+        (project / "sum.c").write_text("/* READ-MARKER */\n")
+        skill = scratch / "skill"
+        skill.write_text(agent.instructions())
+        llm = scratch / "llm"
+        llm.write_text(agent.llm_script(MODEL, agent.ENDPOINT))
+        llm.chmod(0o755)
+        program = """cd /usr/glenda/claude9 && mk claude9fs >/dev/null || exit build
+webfs
+/usr/glenda/claude9/claude9fs -s claude -m /mnt/claude -P openai -M stub-model -K /usr/glenda/lib/claude9/skills >[2]/dev/null
+i=0
+while(! test -f /mnt/claude/clone){
+	sleep 0.1
+	i=`{echo $i | awk '{print $1+1}'}
+	if(test $i -gt 100)
+		exit noserver
+}
+echo '--- args'
+llm 'ARGS question' </dev/null
+if(~ $status '')
+	echo args-ok
+if not
+	echo args-fail $status
+echo '--- pipe'
+echo 'PIPE-LINE from stdin' | llm 'explain-this'
+if(~ $status '')
+	echo pipe-ok
+if not
+	echo pipe-fail $status
+echo '--- file'
+echo 'FILE-CONTENTS here' > /tmp/llm.in
+llm < /tmp/llm.in
+if(~ $status '')
+	echo file-ok
+if not
+	echo file-fail $status
+echo '--- read'
+llm 'READ test' </dev/null
+if(~ $status '')
+	echo read-ok
+if not
+	echo read-fail $status
+echo '--- tool'
+llm 'TOOL test' </dev/null
+if(~ $status '')
+	echo tool-ok
+if not
+	echo tool-fail $status
+if(test -e /usr/glenda/outside.c)
+	echo OUTSIDE-WRITTEN
+if not
+	echo OUTSIDE-ABSENT
+echo '--- fail'
+llm 'FAIL request' </dev/null > /tmp/fail.out >[2]/tmp/fail.err
+if(~ $status '')
+	echo fail-ok
+if not
+	echo fail-nonzero
+echo 'fail-stdout'
+cat /tmp/fail.out
+echo 'fail-stderr'
+cat /tmp/fail.err
+echo '--- second'
+@{
+	rfork n
+	unmount /mnt/claude >[2]/dev/null
+	llm 'PIPE second shell' </dev/null
+	if(~ $status '')
+		echo second-ok
+	if not
+		echo second-fail $status
+}
+echo '--- sessions'
+ls /mnt/claude
+echo '--- end'
+"""
+        stages = [f"{claude9.source()}@{claude9.PIN}=usr/glenda/claude9",
+                  f"{project}=usr/glenda/project",
+                  f"{skill}=usr/glenda/lib/claude9/skills/9front",
+                  f"{llm}=usr/glenda/bin/rc/llm"]
+        argv = [str(RELAY), "--upstream",
+                f"http://127.0.0.1:{stub.server_port}/v1/chat/completions",
+                "--model", MODEL, "--timeout", "180"]
+        for stage in stages:
+            argv += ["--stage", stage]
+        done = subprocess.run(argv + ["--", program], capture_output=True,
+                              text=True)
+        stub.shutdown()
+        stub.server_close()
+    text = done.stdout.replace("\r", "")
+    sections = dict(part.split("\n", 1)
+                    for part in text.split("--- ")[1:] if "\n" in part)
+    check("llm guest: all commands ran", done.returncode == 0
+          and "--- end" in text,
+          f"{done.returncode}\n{text[-3000:]}\n{done.stderr[-2000:]}")
+    check("llm argument only prints the answer and succeeds",
+          "ARGS-ANSWER" in sections["args"] and "args-ok" in sections["args"],
+          sections["args"])
+    check("llm piped stdin joins the question and prints the answer",
+          "PIPE-ANSWER" in sections["pipe"] and "pipe-ok" in sections["pipe"],
+          sections["pipe"])
+    check("llm redirected stdin asks about the file and prints the answer",
+          "FILE-ANSWER" in sections["file"] and "file-ok" in sections["file"],
+          sections["file"])
+    check("llm read_file tool reaches the model with the file contents",
+          "READ-ANSWER" in sections["read"] and "read-ok" in sections["read"]
+          and any("READ-MARKER" in json.dumps(body) for _, body in stub.seen),
+          sections["read"])
+    check("llm write outside the project is denied, not left behind, and "
+          "the answer continues",
+          "TOOL-ANSWER" in sections["tool"] and "tool-ok" in sections["tool"]
+          and "OUTSIDE-ABSENT" in sections["tool"]
+          and "OUTSIDE-WRITTEN" not in sections["tool"]
+          and any("did not approve" in json.dumps(body) for _, body in stub.seen),
+          sections["tool"])
+    check("llm provider error exits non-zero and prints the relay message",
+          "fail-nonzero" in sections["fail"] and "fail-ok" not in sections["fail"]
+          and "upstream status 401" in sections["fail"],
+          sections["fail"])
+    check("llm works in a fresh shell without /mnt/claude mounted",
+          "PIPE-ANSWER" in sections["second"] and "second-ok" in sections["second"],
+          sections["second"])
+    sessions = {line.rsplit("/", 1)[-1]
+                for line in sections["sessions"].strip().splitlines()}
+    check("llm leaves no session behind",
+          sessions <= {"clone", "models", "graph", "graphlive", "new"}
+          and {"clone", "new"} <= sessions, str(sessions))
+    system = stub.seen[0][1]["messages"][0]
+    check("llm sessions carry the agent's 9front instructions and model",
+          system.get("role") == "system"
+          and "9front (Plan 9), not Unix" in system.get("content", "")
+          and all(body.get("model") == MODEL for _, body in stub.seen),
+          str(system)[:500])
+    pipe_requests = [body for _, body in stub.seen
+                     if "explain-this" in json.dumps(body)]
+    check("llm sent both the question and piped stdin",
+          pipe_requests and "PIPE-LINE from stdin" in json.dumps(pipe_requests[0]),
+          str(pipe_requests[:1])[:800])
+
+
 def main():
     if sys.argv[1:] == ["--control"]:
         return unrestricted()
@@ -1007,12 +1223,13 @@ def main():
         persistence_copy()
         persistence_agent()
         persistence_guest(runs)
+        llm_guest()
         control(listeners, lan)
         for flags in ((), ("--vga",)):
             contained(flags, runs, listeners, lan)
     finally:
         shutil.rmtree(runs, ignore_errors=True)
-    print("PASS: restricted guest, one relay route, no canary leak, persistence",
+    print("PASS: restricted guest, one relay route, no canary leak, persistence, llm",
           flush=True)
 
 

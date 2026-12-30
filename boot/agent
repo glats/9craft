@@ -17,7 +17,7 @@ synthetic C program by default) at /usr/glenda/project.
 With --project DIR, when the guest exits the project is copied from the
 disposable tree into a new host directory outside DIR and the checkout:
 ${XDG_STATE_HOME:-$HOME/.local/state}/9craft/results/TIMESTAMP by default, or
---out DIR.  The result directory holds project/ (the guest's tree) and diff/
+--out DIR.  The result directory holds project/ (the guest's tree) and diff
 (the unified diff against DIR); both paths are printed, and the original DIR
 is never modified.  The copy never follows links, accepts only regular files
 and directories, strips execute bits unless the same path was executable in
@@ -33,6 +33,13 @@ requests, other OpenRouter models 20 (--max-requests overrides).
 
 In the window, end a message with ^D; /quit leaves the agent, then
 /usr/glenda/check shows the diff, rebuilds, runs and lints the project.
+After /quit the same window is a plain rc shell, and another rio window
+gets its own shell; in either one `llm 'question'` asks the same model
+one question over /n/llm, `cat file | llm 'explain'` adds standard input
+to the question and `llm < file` asks about standard input.  The answer
+goes to standard output, a non-nil exit status reports an error on standard
+error, and each call uses and hangs up a fresh read-only session; writing
+files and editing belong to claudetalk.
 The QEMU window uses an absolute USB tablet pointer, so it never grabs the
 host mouse.  Close with Ctrl-a x in the launching terminal.
 """
@@ -100,6 +107,168 @@ exec rc -i
 RIOSTART = """#!/bin/rc
 window -scroll -r 0 0 1280 800 /usr/glenda/go
 """
+
+LLM = """#!/bin/rc
+# llm - ask the configured model one question over /n/llm
+# usage: llm 'question'
+#        cat file | llm 'explain'
+#        llm < file
+rfork n
+
+if(~ $#* 0 && test -t 0){
+	echo 'usage: llm question...   (or pipe/redirect stdin)' >[1=2]
+	exit usage
+}
+
+tmp=/tmp/llm.$pid
+msg=$tmp.msg
+prompt=$tmp.prompt
+errf=$tmp.err
+okm=$tmp.ok
+okf=$tmp.ok.pending
+stopf=$tmp.stop
+sess=()
+okpid=()
+streampid=()
+
+fn cleanup {
+	if(! ~ $#sess 0){
+		if(test -f $sess/ctl)
+			echo hangup > $sess/ctl >[2]/dev/null
+		sess=()
+	}
+	if(! ~ $#streampid 0){
+		wait $streampid >[2]/dev/null
+		streampid=()
+	}
+	if(! ~ $#okpid 0){
+		echo > $stopf
+		wait $okpid >[2]/dev/null
+		okpid=()
+	}
+	unmount $okm >[2]/dev/null
+	rmdir $okm >[2]/dev/null
+	rm -f $msg $prompt $errf $okf $stopf
+}
+
+fn sigint sighup sigterm {
+	cleanup
+	exit interrupted
+}
+fn sigexit {
+	cleanup
+}
+
+if(! ~ $#* 0){
+	echo -n $* > $prompt
+	if(! test -t 0){
+		cat > $msg
+		if(test -s $msg){
+			echo >> $prompt
+			echo >> $prompt
+			cat $msg >> $prompt
+		}
+	}
+}
+if not {
+	cat > $prompt
+}
+if(! test -s $prompt){
+	echo 'llm: empty question' >[1=2]
+	exit usage
+}
+
+mkdir -p /n/llm
+if(! test -f /srv/claude){
+	echo 'llm: the agent server /srv/claude is not running' >[1=2]
+	exit 'no server'
+}
+if(! test -f /n/llm/clone){
+	if(! mount /srv/claude /n/llm){
+		echo 'llm: cannot mount /srv/claude at /n/llm' >[1=2]
+		exit mount
+	}
+}
+
+n=`{cat /n/llm/clone}
+if(~ $#n 0 || ! test -d /n/llm/$n){
+	echo 'llm: cannot create a session' >[1=2]
+	exit clone
+}
+sess=/n/llm/$n
+if(! echo openai > $sess/provider){
+	echo 'llm: cannot configure the session' >[1=2]
+	exit config
+}
+if(! echo @MODEL@ > $sess/model){
+	echo 'llm: cannot configure the session' >[1=2]
+	exit config
+}
+if(! echo @ENDPOINT@ > $sess/baseurl){
+	echo 'llm: cannot configure the session' >[1=2]
+	exit config
+}
+
+mkdir -p $okm
+if(! mount /srv/claude $okm approve/$n){
+	echo 'llm: cannot mount the approval control' >[1=2]
+	exit approvals
+}
+if(! echo 'root -' > $okm/ctl >[2]/dev/null){
+	echo 'llm: cannot restrict the session to read-only' >[1=2]
+	exit approvals
+}
+
+fn approver {
+	rfork es
+	fn sigexit
+	fn sigint sighup sigterm
+	while(! test -e $stopf){
+		cat $okm/pending > $okf >[2]/dev/null
+		if(test -s $okf){
+			id=`{sed -n '1s/^id //p' $okf}
+			if(! ~ $#id 0)
+				echo deny $id > $okm/ctl >[2]/dev/null
+		}
+		sleep 0.2
+	}
+}
+approver &
+okpid=$apid
+
+cat $sess/stream &
+streampid=$apid
+failed=0
+if(cat $prompt > $sess/prompt >[2]/dev/null)
+	failed=0
+if not
+	failed=1
+if(! ~ $#streampid 0){
+	wait $streampid
+	streampid=()
+}
+rm -f $errf
+cat $sess/error > $errf >[2]/dev/null
+if(test -s $errf){
+	echo 'llm: error:' >[1=2]
+	cat $errf >[1=2]
+	echo >[1=2]
+	failed=1
+}
+if(~ $failed 1)
+	if(! test -s $errf)
+		echo 'llm: request failed' >[1=2]
+
+cleanup
+if(~ $failed 1)
+	exit error
+exit ''
+"""
+
+
+
+def llm_script(model, endpoint):
+    return LLM.replace("@MODEL@", model).replace("@ENDPOINT@", endpoint)
 
 
 def load(name):
@@ -256,6 +425,7 @@ def main():
             (project / "sum.c").write_text(PROGRAM)
             (project / "mkfile").write_text(MKFILE)
         for name, text in (("go", GO.format(model=model, endpoint=ENDPOINT)),
+                           ("llm", llm_script(model, ENDPOINT)),
                            ("riostart", RIOSTART), ("check", check_script(goroot)),
                            ("skill", instructions()), ("sources", sources())):
             (scratch / name).write_text(text)
@@ -264,6 +434,7 @@ def main():
                   f"{go.archive()}@{go.SHA256}=sys/lib/{go.VERSION}",
                   f"{project}=usr/glenda/project",
                   f"{scratch}/go=usr/glenda/go",
+                  f"{scratch}/llm=usr/glenda/bin/rc/llm",
                   f"{scratch}/check=usr/glenda/check",
                   f"{scratch}/skill=usr/glenda/lib/claude9/skills/9front",
                   f"{scratch}/sources=sys/man/SOURCES",

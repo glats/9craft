@@ -11,3 +11,4 @@ these pages only fill gaps it leaves.
 | `concepts/ape-vs-native.md` | when POSIX C is correct here and when it is a defect |
 | `concepts/vm-loop.md` | what the two modes of the guest are for, and their limits |
 | `log.md` | what changed here, newest last |
+| `agent.md` | how to start an agent session and keep project results |

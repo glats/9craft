@@ -6,7 +6,7 @@ From the checkout, start an interactive session:
 ./boot/agent
 ```
 
-In the QEMU window, press Enter to send a message; press Ctrl-D to finish the message. Close the QEMU window, or press Ctrl-A then `x` in the terminal that launched it.
+In the QEMU window, type the message, press Enter, then press Ctrl-D to send it. Close the QEMU window, or press Ctrl-A then `x` in the terminal that launched it.
 
 To work on a project, pass a directory outside this checkout:
 

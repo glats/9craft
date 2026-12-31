@@ -31,7 +31,9 @@ followed, modes are rebuilt (executable bits only where --collect-base DIR
 allows the same path), sizes and entries are capped, and every skipped entry
 is reported on stderr.  --collect-skip-git omits .git entries at any depth and
 never opens or follows them.  The destination must not exist and must be
-outside the checkout.
+outside the checkout.  --collect-report FILE writes a small JSON completion
+and skip-count record for the launcher; it is optional and never written into
+the checkout.
 
 With a program the exit status is that of boot/exec.  Without one the serial
 console is interactive (quit with Ctrl-a x); --vga adds a screen running rio
@@ -350,13 +352,53 @@ def collect_spec(spec, base, skip_git=False):
     return tuple(parts), resolved, base_path, skip_git
 
 
-def collect_result(run_dir, spec):
+def collect_report_path(value):
+    if value is None:
+        return None
+    target = Path(os.path.abspath(os.path.expanduser(value)))
+    if os.path.lexists(target):
+        raise SystemExit(f"boot/relay: --collect-report {value}: file exists")
+    if not target.parent.is_dir():
+        raise SystemExit(f"boot/relay: --collect-report {value}: parent missing")
+    resolved = target.parent.resolve() / target.name
+    if resolved == CHECKOUT or resolved.is_relative_to(CHECKOUT):
+        raise SystemExit(f"boot/relay: --collect-report {value}: inside checkout")
+    return resolved
+
+
+def write_collect_report(path, report=None):
+    if path is None:
+        return
+    if report is None:
+        data = {"completed": False}
+    else:
+        data = {"completed": True, "files": report.files, "dirs": report.dirs,
+                "bytes": report.bytes, "skipped": len(report.skipped)}
+    payload = (json.dumps(data, sort_keys=True) + "\n").encode()
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+             | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fd = os.open(os.fsencode(path), flags, 0o600)
+    except OSError as error:
+        print(f"boot/relay: cannot write collect report: {error}",
+              file=sys.stderr, flush=True)
+        return
+    try:
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+
+
+def collect_result(run_dir, spec, report_path=None):
     parts, destination, base, skip_git = spec
     try:
         report = persist.collect(run_dir.joinpath(*parts), destination, base,
                                  skip_git=skip_git)
     except OSError as error:
         print(f"boot/relay: collect failed: {error}", file=sys.stderr, flush=True)
+        write_collect_report(report_path)
         return False
     print(f"boot/relay: collected {report.files} file(s), {report.bytes} byte(s), "
           f"{report.dirs} directory(ies) into {destination}",
@@ -364,6 +406,7 @@ def collect_result(run_dir, spec):
     for rel, reason in report.skipped:
         print(f"boot/relay: skipped {persist.display_rel(rel)}: {reason}",
               file=sys.stderr, flush=True)
+    write_collect_report(report_path, report)
     return True
 
 
@@ -398,10 +441,10 @@ def _stage_paths(spec, option, source, dest, path=None):
     given = Path(source)
     if path is None:
         path = given.resolve()
-    if path.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(path) \
-            or Path.home().is_relative_to(path):
-        raise SystemExit(f"boot/relay: {option} {spec}: source must be outside the "
-                         "checkout and must not contain it or the home directory")
+    try:
+        persist.check_stage_location(path, CHECKOUT, Path.home())
+    except ValueError as error:
+        raise SystemExit(f"boot/relay: {option} {spec}: source {error}")
     return given, path, target
 
 
@@ -445,15 +488,13 @@ def staged_project(spec):
     path = None
     if source:
         try:
-            path = persist.host_project_path(source)
+            path = persist.project_source_path(source, CHECKOUT, Path.home())
         except ValueError as error:
             raise SystemExit(f"boot/relay: --stage-project {spec}: {error}")
     _, path, target = _stage_paths(spec, "--stage-project", source, dest, path)
     if not path.is_dir():
         raise SystemExit(f"boot/relay: --stage-project {spec}: "
                          "no such project directory")
-    if any(part.startswith(".") for part in path.parts):
-        raise SystemExit(f"boot/relay: --stage-project {spec}: symlink or dot name")
     stack = [path]
     while stack:
         current = stack.pop()
@@ -596,6 +637,8 @@ def main():
                              "entries and keeping regular .gitignore files")
     parser.add_argument("--collect", metavar="GUEST=HOST_DIR",
                         help="after QEMU exits, copy one guest subtree into a new host dir")
+    parser.add_argument("--collect-report", metavar="FILE",
+                        help="write a JSON collection completion/skip count for the launcher")
     parser.add_argument("--collect-base", metavar="DIR",
                         help="original directory whose executable bits cap --collect")
     parser.add_argument("--collect-skip-git", action="store_true",
@@ -621,8 +664,11 @@ def main():
         parser.error("--collect-base needs --collect")
     if args.collect_skip_git and not args.collect:
         parser.error("--collect-skip-git needs --collect")
+    if args.collect_report and not args.collect:
+        parser.error("--collect-report needs --collect")
     collect = (collect_spec(args.collect, args.collect_base, args.collect_skip_git)
                if args.collect else None)
+    collect_report = collect_report_path(args.collect_report)
 
     key = ""
     if args.key_fd is not None:
@@ -675,7 +721,8 @@ def main():
                     status = guest.run(run_dir, log, program, args.timeout, args.tcg)
             except BaseException as error:
                 failure = error
-            if collect is not None and not collect_result(run_dir, collect):
+            if collect is not None and not collect_result(run_dir, collect,
+                                                          collect_report):
                 if failure is None:
                     status = 2
             if failure is not None:

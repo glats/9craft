@@ -14,17 +14,46 @@ it never enters the guest, an argument or the environment.  The guest holds the
 committed source, the pinned claude9 and Go, and a copy of DIR (or a small
 synthetic C program by default) at /usr/glenda/project.
 
-With --project DIR, when the guest exits the project is copied from the
-disposable tree into a new host directory outside DIR and the checkout:
-${XDG_STATE_HOME:-$HOME/.local/state}/9craft/results/TIMESTAMP by default, or
---out DIR.  The result directory holds project/ (the guest's tree) and diff
-(the unified diff against DIR); both paths are printed, and the original DIR
-is never modified.  Entries named .git (directories or gitfiles) at any depth
-are omitted when staging, collecting and diffing, without being opened or
-followed; regular .gitignore files at any depth are kept and never
-interpreted; a source path containing .git, every other dot-prefixed name
-(including .env and any .gitignore directory, symlink or special file) and
-every symlink are still refused.
+With --project DIR, the host validates DIR with the shared source path policy
+(outside the checkout, not containing the checkout or home, no dot-prefixed
+component) and validates the default result location outside DIR and the
+checkout before creating anything.  The host then snapshots exactly what will
+be staged before booting, so the guest works on that isolated copy and the diff
+is computed against the staged snapshot rather than DIR's live state at exit.
+The snapshot lives in a private host temporary directory and the guest cannot
+reach or write it.  By default, after the guest exits the host collects the
+guest tree, builds the diff, shows it and asks on the host terminal (stdin
+and stdout must both be terminals; the prompt is read from /dev/tty, separate
+from QEMU) to type yes.  Only yes modifies DIR.  All file and directory
+additions, edits and deletions shown in the diff are applied, including
+binary and large files; modified files keep their original modes, new files
+get mode 0600 and new directories 0700, no executable bit is added, and no
+Git command, hook or external diff driver runs.  Every affected destination
+is checked against the snapshot first: host edits, additions, removals,
+type changes, symlinks, hard links or directory substitutions cause conflicts
+before any write, while unrelated host changes are left alone.  Intervening
+host writes between the checks and each final create, rename or unlink are
+detected only to the extent practical; there is no transaction or atomicity
+across paths.  If collection was incomplete or failed, entries were skipped
+or capped, the diff was incomplete, a preflight conflict occurred, or the
+answer was no/EOF/non-interactive, no writes are made, DIR is untouched, and
+the collected copy and diff are preserved at the printed result path.  If an
+I/O error occurs during the apply itself, the result is preserved, partial
+work already applied is reported, and DIR is not rolled back; a retry then
+conflicts honestly if those partial changes remain.  A clean successful apply,
+or a complete no-op, removes this run's collected result directory; earlier
+results are never touched.  The reviewed result tree and file digests are
+pinned before the diff is displayed and rechecked after yes; any change or
+structural difference refuses all writes.  The display diff is never parsed as
+a patch.
+--out NEW is explicit export-only: it writes NEW/project and NEW/diff and
+prints both paths without prompting or modifying DIR.  Entries named .git
+(directories or gitfiles) at any depth are omitted when snapshotting,
+staging, collecting and diffing, without being opened or followed; regular
+.gitignore files at any depth are kept and never interpreted; a source path
+containing .git, every other dot-prefixed name (including .env and any
+.gitignore directory, symlink or special file) and every symlink are still
+refused at staging, and hidden or reserved guest paths are refused at apply.
 The copy never follows links, accepts only regular files
 and directories, strips execute bits unless the same path was executable in
 DIR, caps size and entry count, and reports anything skipped.  The diff is
@@ -62,14 +91,17 @@ host mouse.  Close with Ctrl-a x in the launching terminal.
 import argparse
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parent.parent
+SCRATCH_PARENT = Path("/tmp").resolve()
 PROVIDERS = {
     "opencode-go": ("https://opencode.ai/inference/go/openai/v1/chat/completions",
                     "deepseek-v4.1-flash", "opencode_go_api_key"),
@@ -542,6 +574,73 @@ echo '--- end'
 """
 
 
+def read_collect_report(path):
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("completed") is not True:
+        return None
+    skipped = data.get("skipped")
+    if type(skipped) is not int or skipped < 0:
+        return None
+    return data
+
+
+def confirm_apply(target):
+    if not (getattr(sys.stdin, "isatty", lambda: False)()
+            and getattr(sys.stdout, "isatty", lambda: False)()):
+        return None
+    flags = (os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fd = os.open("/dev/tty", flags)
+    except OSError:
+        return None
+    try:
+        if not os.isatty(fd):
+            return None
+        prompt = (f"Apply all changes shown above (including binary files) to "
+                  f"{target}? Type yes to apply; anything else keeps the saved "
+                  "result: ")
+        os.write(fd, prompt.encode("utf-8", "replace"))
+        line = bytearray()
+        while len(line) < 256:
+            try:
+                char = os.read(fd, 1)
+            except InterruptedError:
+                continue
+            if not char:
+                return False
+            if char in (b"\n", b"\r"):
+                break
+            line.extend(char)
+        return bytes(line).strip() == b"yes"
+    finally:
+        os.close(fd)
+
+
+def show_diff(path):
+    try:
+        text = path.read_text(errors="replace")
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError:
+        return False
+    return True
+
+
+def result_location(path, project):
+    resolved = path.resolve()
+    if resolved == project or resolved.is_relative_to(project):
+        raise ValueError("must be outside the project directory")
+    if resolved == CHECKOUT or resolved.is_relative_to(CHECKOUT):
+        raise ValueError("must be outside the checkout")
+    return resolved
+
+
 def main():
     parser = argparse.ArgumentParser(
         usage="%(prog)s [--provider {opencode-go,openrouter}] [--model NAME] "
@@ -555,11 +654,14 @@ def main():
                         help="keyboard layout from sys/lib/kbmap for the graphical "
                              "guest (default: la; us keeps the US layout)")
     parser.add_argument("--project",
-                        help="directory outside the checkout to work on; its result "
-                             "and diff are copied back on exit")
+                        help="directory outside the checkout to work on; after the "
+                             "guest exits, show the diff and ask to apply changes "
+                             "to it")
     parser.add_argument("--out",
-                        help="new directory for the result copy and diff "
-                             "(default: XDG state results/TIMESTAMP)")
+                        help="explicit export-only result directory outside the "
+                             "checkout and project; never prompts or modifies the "
+                             "project (default: temporary state result, removed after "
+                             "a successful apply)")
     parser.add_argument("--upstream", help="custom URL; requires its own --key-file")
     parser.add_argument("--key-file", type=Path)
     args, extra = parser.parse_known_args()
@@ -570,19 +672,23 @@ def main():
     if args.project is not None:
         persist = load("persist.py")
         try:
-            project_resolved = persist.host_project_path(args.project)
+            project_resolved = persist.project_source_path(
+                args.project, CHECKOUT, Path.home())
         except ValueError as error:
             parser.error(f"--project path {error}")
         if args.out is not None:
             out_dir = Path(os.path.abspath(os.path.expanduser(args.out)))
             if os.path.lexists(out_dir):
                 parser.error(f"--out {out_dir} already exists; results never overwrite")
-            out_resolved = out_dir.resolve()
-            if out_resolved == project_resolved \
-                    or out_resolved.is_relative_to(project_resolved):
-                parser.error("--out must be outside the project directory")
-            if out_resolved.is_relative_to(CHECKOUT):
-                parser.error("--out must be outside the checkout")
+            try:
+                result_location(out_dir, project_resolved)
+            except ValueError as error:
+                parser.error(f"--out {error}")
+        else:
+            try:
+                result_location(persist.results_root(), project_resolved)
+            except (OSError, ValueError) as error:
+                parser.error(f"default result location {error}; use --out NEW")
     default_url, default_model, key_name = PROVIDERS[args.provider]
     upstream = default_url if args.upstream is None else args.upstream
     model = default_model if args.model is None else args.model
@@ -605,14 +711,25 @@ def main():
     claude9 = load("test-claude9")
     go = load("test-p9lint")
     goroot = f"/sys/lib/{go.VERSION}/go"
-    with tempfile.TemporaryDirectory(prefix="9craft-agent-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="9craft-agent-",
+                                     dir=str(SCRATCH_PARENT)) as scratch:
         scratch = Path(scratch)
         project = args.project
+        baseline = None
         if project is None:
             project = scratch / "project"
             project.mkdir()
             (project / "sum.c").write_text(PROGRAM)
             (project / "mkfile").write_text(MKFILE)
+        else:
+            try:
+                baseline = persist.capture_baseline(project_resolved,
+                                                    scratch / "baseline")
+            except OSError as error:
+                print(f"boot/agent: cannot snapshot project: {error}",
+                      file=sys.stderr)
+                return 2
+            project = baseline.root
         for name, text in (("go", GO.format(model=model, endpoint=ENDPOINT)),
                            ("llm", llm_script(model, ENDPOINT)),
                            ("llmplumb", LLMPLUMB), ("plumbing", plumbing_script()),
@@ -645,6 +762,7 @@ def main():
         original = project_resolved
         key = os.open(key_file, os.O_RDONLY)
         result_root = None
+        report_path = scratch / "collect-report" if persist is not None else None
         try:
             if persist is not None:
                 try:
@@ -654,7 +772,8 @@ def main():
                           file=sys.stderr)
                     return 2
                 argv += ["--collect", f"usr/glenda/project={result_root / 'project'}",
-                         "--collect-base", str(original), "--collect-skip-git"]
+                         "--collect-base", str(baseline.root), "--collect-skip-git",
+                         "--collect-report", str(report_path)]
             try:
                 code = subprocess.run(
                     argv + ["--key-fd", str(key)] + extra,
@@ -670,32 +789,140 @@ def main():
                 result = result_root / "project"
                 diff = result_root / "diff"
                 if not result.is_symlink() and result.is_dir():
+                    report = None
+                    plan = None
+                    plan_conflicts = []
+                    if args.out is None:
+                        report = read_collect_report(report_path)
+                        if report is not None and report.get("skipped") == 0:
+                            plan, plan_conflicts = persist.plan_result(baseline,
+                                                                       result)
                     try:
-                        skipped = persist.write_diff(original, result, diff,
-                                                      skip_git=True)
+                        diff_skipped = persist.write_diff(baseline.root, result, diff,
+                                                          skip_git=True)
                     except OSError as error:
                         print(f"boot/agent: diff failed: {error}", file=sys.stderr)
                         print(f"result: {result}")
                         if code == 0:
                             code = 1
-                    else:
-                        for rel, reason in skipped:
-                            print(f"boot/agent: diff skipped {persist.display_rel(rel)}: "
-                                  f"{reason}", file=sys.stderr)
+                        return code
+                    for rel, reason in diff_skipped:
+                        print(f"boot/agent: diff skipped {persist.display_rel(rel)}: "
+                              f"{reason}", file=sys.stderr)
+                    if args.out is not None:
                         print(f"result: {result}")
                         print(f"diff: {diff}")
                         if code != 0:
                             print(f"boot/agent: session ended with status {code}; "
                                   "saved the result so far", file=sys.stderr)
-                else:
+                        return code
+                    if not show_diff(diff):
+                        print("boot/agent: not applying: could not display diff",
+                              file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code == 0:
+                            code = 1
+                        return code
+                    complete = (report is not None and report.get("skipped") == 0
+                                and not diff_skipped)
+                    if not complete:
+                        if report is None:
+                            print("boot/agent: not applying: collection status is "
+                                  "missing or failed", file=sys.stderr)
+                        elif report.get("skipped"):
+                            print(f"boot/agent: not applying: collection skipped "
+                                  f"{report['skipped']} entry(ies)", file=sys.stderr)
+                        else:
+                            print("boot/agent: not applying: diff was incomplete",
+                                  file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code == 0:
+                            code = 1
+                        return code
+                    if plan_conflicts:
+                        print("boot/agent: apply refused: conflicts in the collected "
+                              "result", file=sys.stderr)
+                        for rel, reason in plan_conflicts:
+                            where = persist.display_rel(rel) if rel else "."
+                            print(f"boot/agent: conflict {where}: {reason}",
+                                  file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code == 0:
+                            code = 1
+                        return code
+                    if diff.stat().st_size == 0:
+                        try:
+                            shutil.rmtree(result_root)
+                        except OSError as error:
+                            print(f"boot/agent: no changes, but could not remove "
+                                  f"{result_root}: {error}", file=sys.stderr)
+                            print(f"result: {result}")
+                            if code == 0:
+                                code = 1
+                        else:
+                            print("boot/agent: no changes to apply")
+                        return code
+                    answer = confirm_apply(original)
+                    if answer is not True:
+                        if answer is None:
+                            print("boot/agent: not applying: no interactive terminal "
+                                  "for confirmation", file=sys.stderr)
+                        else:
+                            print("boot/agent: not applied; saved result kept",
+                                  file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code != 0:
+                            print(f"boot/agent: session ended with status {code}",
+                                  file=sys.stderr)
+                        return code
+                    outcome = persist.apply_result(original, baseline, result,
+                                                   plan=plan)
+                    if outcome.conflicts:
+                        print("boot/agent: apply refused: conflicts with the original "
+                              "directory", file=sys.stderr)
+                        for rel, reason in outcome.conflicts:
+                            where = persist.display_rel(rel) if rel else "."
+                            print(f"boot/agent: conflict {where}: {reason}",
+                                  file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code == 0:
+                            code = 1
+                        return code
+                    if outcome.error is not None:
+                        print(f"boot/agent: apply failed: {outcome.error}",
+                              file=sys.stderr)
+                        for operation, rel in outcome.applied:
+                            print(f"boot/agent: already applied {operation} "
+                                  f"{persist.display_rel(rel)}", file=sys.stderr)
+                        print(f"result: {result}")
+                        print(f"diff: {diff}")
+                        if code == 0:
+                            code = 1
+                        return code
+                    print(f"boot/agent: applied {len(outcome.applied)} change(s) "
+                          f"to {original}")
                     try:
-                        result_root.rmdir()
-                    except OSError:
-                        pass
-                    print("boot/agent: no result saved: the session left nothing "
-                          "to collect", file=sys.stderr)
-                    if code == 0:
-                        code = 1
+                        shutil.rmtree(result_root)
+                    except OSError as error:
+                        print(f"boot/agent: applied, but could not remove collected "
+                              f"result {result_root}: {error}", file=sys.stderr)
+                        print(f"result: {result}")
+                        if code == 0:
+                            code = 1
+                    return code
+                try:
+                    result_root.rmdir()
+                except OSError:
+                    pass
+                print("boot/agent: no result saved: the session left nothing "
+                      "to collect", file=sys.stderr)
+                if code == 0:
+                    code = 1
             return code
         finally:
             os.close(key)

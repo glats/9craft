@@ -14,8 +14,11 @@ import importlib.util
 import io
 import json
 import os
+import pty
 import secrets
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1287,6 +1290,9 @@ def persistence_agent():
                 "*.o\n*.6\nAGENT-IGNORE-NEW\n")
             (destination / "sub" / ".gitignore").write_text(
                 "*.6\nAGENT-NEST-NEW\n")
+            if "--collect-report" in argv:
+                Path(argv[argv.index("--collect-report") + 1]).write_text(
+                    json.dumps({"completed": True, "skipped": 0}) + "\n")
             return SimpleNamespace(returncode=0)
 
         def failing_run(argv, **kwargs):
@@ -1340,9 +1346,15 @@ def persistence_agent():
               and "--collect" in launched[0]
               and "--collect-base" in launched[0]
               and "--collect-skip-git" in launched[0]
+              and "--collect-report" in launched[0]
               and "--stage-project" in launched[0]
               and launched[0][launched[0].index("--stage-project") + 1]
-              == f"{project}=usr/glenda/project"
+              .endswith("=usr/glenda/project")
+              and launched[0][launched[0].index("--stage-project") + 1]
+              .rpartition("=")[0] != str(project)
+              and launched[0][launched[0].index("--stage-project") + 1]
+              .rpartition("=")[0]
+              == launched[0][launched[0].index("--collect-base") + 1]
               and launched[0].count("--stage-project") == 1
               and (paths[0][0] / "a.c").read_text() == "new\n"
               and (paths[0][0] / "added.c").exists()
@@ -1427,6 +1439,38 @@ def persistence_agent():
               done.returncode == 2
               and "--project path must not contain symlinks" in done.stderr,
               f"{done.returncode} {done.stderr[-500:]}")
+        hidden_parent = root / ".hidden-parent"
+        hidden_parent.mkdir()
+        hidden_project = hidden_parent / "project"
+        hidden_project.mkdir()
+        env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state))
+        for label, target, message, cwd in (
+                ("inside checkout", "usr/glenda", "outside the checkout", CHECKOUT),
+                ("hidden parent", str(hidden_project), "dot-prefixed", None),
+                ("checkout ancestor", str(CHECKOUT.parent), "outside the checkout", None),
+                ("home", str(home), "home directory", None),
+                ("home ancestor", str(root), "home directory", None)):
+            done = subprocess.run(
+                [str(CHECKOUT / "boot/agent"), "--project", target],
+                capture_output=True, text=True, env=env, cwd=cwd)
+            check(f"agent: refuses --project {label} before snapshot or boot",
+                  done.returncode == 2 and message in done.stderr,
+                  f"{done.returncode} {done.stderr[-500:]}")
+        before_project = snapshot(project)
+        for label, xdg, message in (
+                ("inside project", project / "no-such-state",
+                 "default result location must be outside the project directory"),
+                ("inside checkout", CHECKOUT / "boot" / "no-such-state",
+                 "default result location must be outside the checkout")):
+            target = xdg / "9craft"
+            done = subprocess.run(
+                [str(CHECKOUT / "boot/agent"), "--project", str(project)],
+                capture_output=True, text=True,
+                env=dict(env, XDG_STATE_HOME=str(xdg)))
+            check(f"agent: refuses default results location {label} before creating dirs",
+                  done.returncode == 2 and message in done.stderr
+                  and not target.exists() and snapshot(project) == before_project,
+                  f"{done.returncode} {done.stderr[-500:]} {target.exists()}")
 
 
 def persistence_guest(runs):
@@ -1453,15 +1497,20 @@ def persistence_guest(runs):
             "echo hostile > 'bad name'\n"
             "echo PERSIST-DONE\n"
         )
+        report_path = root / "collect-report"
         argv = [str(RELAY), "--stage", f"{project}=usr/glenda/project",
                 "--collect", f"usr/glenda/project={result}",
-                "--collect-base", str(project), "--timeout", "60", "--", program]
+                "--collect-base", str(project), "--collect-report",
+                str(report_path), "--timeout", "60", "--", program]
         done = subprocess.run(argv, capture_output=True, text=True)
+        report = json.loads(report_path.read_text()) if report_path.is_file() else {}
         check("persist guest: contained session edits, adds and deletes, and copies "
               "the result",
               done.returncode == 0 and "PERSIST-DONE" in done.stdout
-              and "boot/relay: collected" in done.stderr and result.is_dir(),
-              f"{done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}")
+              and "boot/relay: collected" in done.stderr and result.is_dir()
+              and report.get("completed") is True and report.get("skipped") == 0,
+              f"{done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}\n"
+              f"{report}")
         check("persist guest: the original project is byte-identical and unchanged",
               snapshot(project) == before, str(snapshot(project)))
         weird = result / "bad name"
@@ -1539,11 +1588,15 @@ def persistence_git_guest(runs):
             "rm gone.c\n"
             "echo PERSIST-GIT-DONE\n"
         )
+        git_report_path = root / "git-collect-report"
         argv = [str(RELAY), "--stage-project", f"{project}=usr/glenda/project",
                 "--collect", f"usr/glenda/project={result}",
                 "--collect-base", str(project), "--collect-skip-git",
+                "--collect-report", str(git_report_path),
                 "--timeout", "60", "--", program]
         done = subprocess.run(argv, capture_output=True, text=True)
+        git_report = (json.loads(git_report_path.read_text())
+                      if git_report_path.is_file() else {})
         check("persist git guest: contained session with .git root, nested gitfile "
               "and root/nested .gitignore edits, adds and deletes",
               done.returncode == 0 and "PERSIST-GIT-DONE" in done.stdout
@@ -1552,8 +1605,11 @@ def persistence_git_guest(runs):
               and "IGNORE-ROOT-CANARY" in done.stdout
               and "IGNORE-NEST-CANARY" in done.stdout
               and "boot/relay: collected" in done.stderr and result.is_dir()
+              and git_report.get("completed") is True
+              and git_report.get("skipped") == 0
               and not list(runs.glob("run-*")),
-              f"{done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}")
+              f"{done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}\n"
+              f"{git_report}")
         check("persist git guest: original project including .git is byte-identical "
               "and unchanged",
               snapshot(project) == before, str(snapshot(project)))
@@ -1596,6 +1652,802 @@ def persistence_git_guest(runs):
               and "gitdir:" not in text
               and not diff_skipped,
               text[:3000])
+
+
+def persistence_apply():
+    persist = load_boot("persist.py")
+    with tempfile.TemporaryDirectory(prefix="9craft-apply-") as scratch:
+        root = Path(scratch)
+        project = root / "project"
+        project.mkdir()
+        (project / ".git" / "hooks").mkdir(parents=True)
+        (project / ".git" / "config").write_text("GIT-ROOT-SECRET\n")
+        hook_marker = root / "HOOK-RAN"
+        (project / ".git" / "hooks" / "pre-commit").write_text(
+            f"#!/bin/sh\necho hook > {hook_marker}\n")
+        (project / "a.c").write_text("old\n")
+        (project / "a.c").chmod(0o644)
+        (project / "exec.sh").write_text("#!/bin/rc\nold\n")
+        (project / "exec.sh").chmod(0o750)
+        (project / "gone.c").write_text("gone\n")
+        (project / "moved-from.c").write_text("move-me\n")
+        (project / "olddir" / "deep").mkdir(parents=True)
+        (project / "olddir" / "deep" / "deep.c").write_text("deep\n")
+        (project / "sub").mkdir()
+        (project / "sub" / "keep.txt").write_text("keep\n")
+        (project / ".gitignore").write_text("*.o\nROOT-OLD\n")
+        (project / "sub" / ".gitignore").write_text("*.6\nNEST-OLD\n")
+        (project / "unrelated.txt").write_text("unrelated\n")
+        git_before = snapshot(project / ".git")
+        baseline = persist.capture_baseline(project, root / "baseline")
+        check("apply: baseline snapshot omits .git and keeps .gitignore",
+              not (baseline.root / ".git").exists()
+              and (baseline.root / ".gitignore").read_text() == "*.o\nROOT-OLD\n"
+              and (baseline.root / "sub" / ".gitignore").read_text()
+              == "*.6\nNEST-OLD\n"
+              and (b".git",) not in baseline.entries
+              and (b".gitignore",) in baseline.entries
+              and snapshot(project / ".git") == git_before,
+              str(sorted(baseline.entries)))
+        result = root / "result"
+        shutil.copytree(baseline.root, result)
+        (result / "a.c").write_text("new\n")
+        (result / "a.c").chmod(0o777)
+        (result / "exec.sh").write_text("#!/bin/rc\nnew\n")
+        (result / "exec.sh").chmod(0o600)
+        (result / "gone.c").unlink()
+        (result / "moved-from.c").unlink()
+        (result / "moved-to.c").write_text("move-me\n")
+        shutil.rmtree(result / "olddir")
+        (result / "added.c").write_text("added\n")
+        (result / "added.c").chmod(0o755)
+        (result / "newdir" / "sub").mkdir(parents=True)
+        (result / "newdir" / "sub" / "new.c").write_text("nested\n")
+        (result / "newdir" / "sub" / "new.c").chmod(0o777)
+        (result / "bin.out").write_bytes(b"\0BINARY-BUILD\n")
+        (result / "bin.out").chmod(0o755)
+        (result / ".gitignore").write_text("*.o\n*.6\nROOT-NEW\n")
+        (result / "sub" / ".gitignore").write_text("*.6\nNEST-NEW\n")
+        (project / "unrelated.txt").write_text("host-changed\n")
+        (project / "host-added.txt").write_text("host-new\n")
+        diff_text, diff_skipped = persist.diff_trees(baseline.root, result)
+        check("apply: diff against the staged baseline lists edits, adds, deletes, "
+              "directories and binaries without host-only changes",
+              not diff_skipped
+              and "--- a/a.c\n+++ b/a.c" in diff_text
+              and "-old\n+new" in diff_text
+              and "--- a/gone.c\n+++ /dev/null" in diff_text
+              and "--- a/moved-from.c\n+++ /dev/null" in diff_text
+              and "--- /dev/null\n+++ b/moved-to.c" in diff_text
+              and "--- /dev/null\n+++ b/added.c" in diff_text
+              and "Directory b/newdir added" in diff_text
+              and "Directory a/olddir deleted" in diff_text
+              and "Binary files /dev/null and b/bin.out differ" in diff_text
+              and "ROOT-OLD" in diff_text and "ROOT-NEW" in diff_text
+              and "NEST-OLD" in diff_text and "NEST-NEW" in diff_text
+              and "unrelated" not in diff_text
+              and "GIT-ROOT-SECRET" not in diff_text
+              and "hooks" not in diff_text,
+              diff_text[:3000])
+        outcome = persist.apply_result(project, baseline, result)
+        check("apply: apply succeeds with no conflicts and applies every change",
+              not outcome.conflicts and outcome.error is None
+              and len(outcome.applied) >= 8,
+              f"{outcome.conflicts} {outcome.error} {outcome.applied}")
+        check("apply: modified files get new bytes and preserve original modes "
+              "without new execute bits",
+              (project / "a.c").read_text() == "new\n"
+              and (project / "a.c").stat().st_mode & 0o777 == 0o644
+              and (project / "exec.sh").read_text() == "#!/bin/rc\nnew\n"
+              and (project / "exec.sh").stat().st_mode & 0o777 == 0o750,
+              str([(name, oct((project / name).stat().st_mode & 0o777))
+                   for name in ("a.c", "exec.sh")]))
+        check("apply: added files are 0600, added directories are 0700 and "
+              "deleted paths are removed",
+              (project / "added.c").read_text() == "added\n"
+              and (project / "added.c").stat().st_mode & 0o777 == 0o600
+              and (project / "bin.out").read_bytes() == b"\0BINARY-BUILD\n"
+              and (project / "bin.out").stat().st_mode & 0o777 == 0o600
+              and (project / "newdir").stat().st_mode & 0o777 == 0o700
+              and (project / "newdir" / "sub").stat().st_mode & 0o777 == 0o700
+              and (project / "newdir" / "sub" / "new.c").read_text() == "nested\n"
+              and (project / "newdir" / "sub" / "new.c").stat().st_mode & 0o777
+              == 0o600
+              and not (project / "gone.c").exists()
+              and not (project / "moved-from.c").exists()
+              and (project / "moved-to.c").read_text() == "move-me\n"
+              and (project / "moved-to.c").stat().st_mode & 0o777 == 0o600
+              and not (project / "olddir").exists(),
+              str([(str(path.relative_to(project)),
+                    oct(path.stat().st_mode & 0o777))
+                   for path in project.rglob("*") if not path.is_symlink()]))
+        check("apply: .gitignore edits apply and .git stays untouched with no hook run",
+              (project / ".gitignore").read_text() == "*.o\n*.6\nROOT-NEW\n"
+              and (project / "sub" / ".gitignore").read_text()
+              == "*.6\nNEST-NEW\n"
+              and snapshot(project / ".git") == git_before
+              and (project / ".git" / "config").read_text() == "GIT-ROOT-SECRET\n"
+              and not hook_marker.exists(),
+              str(snapshot(project / ".git")))
+        check("apply: unrelated host edits and additions are untouched",
+              (project / "unrelated.txt").read_text() == "host-changed\n"
+              and (project / "host-added.txt").read_text() == "host-new\n",
+              str(sorted(path.name for path in project.iterdir())))
+        check("apply: no temporary apply file remains",
+              not any(path.name.startswith(".9craft-apply-")
+                      for path in project.rglob("*")),
+              str(list(project.rglob("*"))))
+
+
+def persistence_apply_conflicts():
+    persist = load_boot("persist.py")
+    with tempfile.TemporaryDirectory(prefix="9craft-apply-conflicts-") as scratch:
+        root = Path(scratch)
+
+        def make_case(name):
+            base = root / name
+            project = base / "project"
+            outside = base / "outside"
+            project.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "secret").write_text("OUTSIDE-SECRET\n")
+            (project / "a.c").write_text("old\n")
+            (project / "b.c").write_text("bold\n")
+            (project / "gone.c").write_text("gone\n")
+            (project / "dir").mkdir()
+            (project / "dir" / "keep.c").write_text("keep\n")
+            baseline = persist.capture_baseline(project, base / "baseline")
+            result = base / "result"
+            shutil.copytree(baseline.root, result)
+            (result / "a.c").write_text("new\n")
+            (result / "added.c").write_text("added\n")
+            (result / "gone.c").unlink()
+            (result / "dir" / "new.c").write_text("dirnew\n")
+            return base, project, outside, baseline, result
+
+        def expect_conflict(label, mutate, fragment=None):
+            base, project, outside, baseline, result = make_case(label)
+            mutate(base, project, outside, baseline, result, project / "a.c")
+            before = snapshot(project)
+            outside_before = snapshot(outside)
+            outcome = persist.apply_result(project, baseline, result)
+            check(f"apply conflict: {label} leaves zero writes",
+                  outcome.conflicts and not outcome.applied
+                  and outcome.error is None
+                  and snapshot(project) == before
+                  and snapshot(outside) == outside_before
+                  and not any(path.name.startswith(".9craft-apply-")
+                              for path in project.rglob("*"))
+                  and (fragment is None
+                       or any(fragment in reason
+                              for _, reason in outcome.conflicts)),
+                  f"{outcome.conflicts} {outcome.applied} {outcome.error}")
+
+        expect_conflict("host edits a target file", lambda b, p, o, bl, r, a:
+                        (p / "a.c").write_text("host-edit\n"), "content changed")
+        expect_conflict("host creates an added target", lambda b, p, o, bl, r, a:
+                        (p / "added.c").write_text("host-created\n"),
+                        "already exists")
+        expect_conflict("host deletes a modified target", lambda b, p, o, bl, r, a:
+                        (p / "a.c").unlink(), "missing")
+        expect_conflict("host deletes a deleted target", lambda b, p, o, bl, r, a:
+                        (p / "gone.c").unlink(), "missing")
+        expect_conflict("host edits a deleted target", lambda b, p, o, bl, r, a:
+                        (p / "gone.c").write_text("host-change\n"),
+                        "content changed")
+        expect_conflict("host replaces a target with a symlink", lambda b, p, o, bl, r, a:
+                        ((p / "a.c").unlink(),
+                         os.symlink(o / "secret", p / "a.c")),
+                        "regular file")
+        expect_conflict("host hardlinks a modified target", lambda b, p, o, bl, r, a:
+                        os.link(p / "a.c", p / "a.link"), "hard link")
+        expect_conflict("host chmods an ancestor directory", lambda b, p, o, bl, r, a:
+                        (p / "dir").chmod(0o700), "parent directory changed")
+        expect_conflict("host substitutes a parent directory with a symlink",
+                        lambda b, p, o, bl, r, a:
+                        (shutil.rmtree(p / "dir"),
+                         os.symlink(o, p / "dir")), "unavailable")
+        base, project, outside, baseline, result = make_case("root-chmod")
+        project.chmod(0o700)
+        before = snapshot(project)
+        outcome = persist.apply_result(project, baseline, result)
+        check("apply conflict: host chmods the project root leaves zero writes",
+              outcome.conflicts and not outcome.applied and outcome.error is None
+              and snapshot(project) == before
+              and project.stat().st_mode & 0o777 == 0o700
+              and any("project directory changed" in reason
+                      for _, reason in outcome.conflicts),
+              f"{outcome.conflicts} {outcome.applied} {outcome.error}")
+        base, project, outside, baseline, result = make_case("host-extra-in-removed-dir")
+        shutil.rmtree(result / "dir")
+        (result / "added.c").unlink()
+        (result / "a.c").write_text("old\n")
+        (result / "gone.c").write_text("gone\n")
+        (project / "dir" / "host-extra.c").write_text("extra\n")
+        before = snapshot(project)
+        outcome = persist.apply_result(project, baseline, result)
+        check("apply conflict: host-extra-in-removed-dir leaves zero writes",
+              outcome.conflicts and not outcome.applied
+              and snapshot(project) == before
+              and any("unexpected entry" in reason
+                      for _, reason in outcome.conflicts),
+              f"{outcome.conflicts} {outcome.applied}")
+        base, project, outside, baseline, result = make_case("type-collision")
+        (result / "a.c").unlink()
+        (result / "a.c").mkdir()
+        before = snapshot(project)
+        outcome = persist.apply_result(project, baseline, result)
+        check("apply conflict: file-to-directory type collision refuses all writes",
+              outcome.conflicts and not outcome.applied
+              and any("type collision" in reason
+                      for _, reason in outcome.conflicts)
+              and snapshot(project) == before,
+              f"{outcome.conflicts} {outcome.applied}")
+        for name, make in (
+                ("hidden-dot-env", lambda r: (r / ".env").write_text("x\n")),
+                ("hidden-git", lambda r: (r / ".git").mkdir()),
+                ("gitignore-directory", lambda r: (r / ".gitignore").mkdir()),
+                ("result-symlink", lambda r: os.symlink("/etc/passwd",
+                                                        r / "leak"))):
+            base, project, outside, baseline, result = make_case(name)
+            make(result)
+            before = snapshot(project)
+            outcome = persist.apply_result(project, baseline, result)
+            check(f"apply conflict: {name} refuses all writes",
+                  outcome.conflicts and not outcome.applied
+                  and snapshot(project) == before,
+                  f"{outcome.conflicts} {outcome.applied} {outcome.error}")
+        base, project, outside, baseline, result = make_case("result-hardlink")
+        os.link(result / "a.c", result / "a.link")
+        before = snapshot(project)
+        outcome = persist.apply_result(project, baseline, result)
+        check("apply conflict: result hard links refuse all writes",
+              outcome.conflicts and not outcome.applied
+              and snapshot(project) == before
+              and any("hard link" in reason
+                      for _, reason in outcome.conflicts),
+              f"{outcome.conflicts} {outcome.applied}")
+        base, project, outside, baseline, result = make_case("retry-failure")
+        (result / "b.c").write_text("bnew\n")
+        real_rename = os.rename
+
+        def failing_rename(src, dst, *args, **kwargs):
+            if dst == b"b.c":
+                raise OSError(5, "injected rename failure")
+            return real_rename(src, dst, *args, **kwargs)
+
+        os.rename = failing_rename
+        try:
+            outcome = persist.apply_result(project, baseline, result)
+        finally:
+            os.rename = real_rename
+        check("apply failure: a mid-apply I/O error is reported with partial work "
+              "and no leftover temp file",
+              outcome.error is not None
+              and ("modify", (b"a.c",)) in outcome.applied
+              and (project / "a.c").read_text() == "new\n"
+              and (project / "b.c").read_text() == "bold\n"
+              and not (project / "added.c").exists()
+              and (project / "gone.c").exists()
+              and not any(path.name.startswith(".9craft-apply-")
+                          for path in project.rglob("*")),
+              f"{outcome.error} {outcome.applied}")
+        before_retry = snapshot(project)
+        retry = persist.apply_result(project, baseline, result)
+        check("apply failure: retrying after partial writes conflicts honestly "
+              "without overwriting",
+              retry.conflicts and not retry.applied and retry.error is None
+              and snapshot(project) == before_retry
+              and (project / "b.c").read_text() == "bold\n"
+              and not (project / "added.c").exists(),
+              f"{retry.conflicts} {retry.applied} {retry.error}")
+
+
+def persistence_agent_apply():
+    persist = load_boot("persist.py")
+    agent = load_boot("agent")
+    relay = load_boot("relay")
+    with tempfile.TemporaryDirectory(prefix="9craft-agent-apply-") as scratch:
+        root = Path(scratch)
+        pins = SimpleNamespace(source=lambda: "s", PIN="p", archive=lambda: "a",
+                               SHA256="h", VERSION="v")
+
+        def run_agent(name, edits=None, report="complete", code=0, use_out=False,
+                      confirm=None, rmtree_fail=False, tmpdir=None,
+                      validate_stage=False, show_diff_fail=False):
+            base = root / name
+            project = base / "project"
+            project.mkdir(parents=True)
+            (project / "a.c").write_text("old\n")
+            (project / "gone.c").write_text("gone\n")
+            (project / "keep.c").write_text("keep\n")
+            home = base / "home"
+            key = home / ".config/sops-nix/secrets/ai/opencode_go_api_key"
+            key.parent.mkdir(parents=True)
+            key.write_text("fake-key\n")
+            state = base / "state"
+            state.mkdir()
+            export = base / "export"
+            launched = []
+
+            def fake_load(module):
+                return persist if module == "persist.py" else pins
+
+            def fake_run(argv, **kwargs):
+                launched.append(argv)
+                if validate_stage:
+                    relay.staged_project(
+                        argv[argv.index("--stage-project") + 1])
+                destination = Path(argv[argv.index("--collect") + 1]
+                                   .partition("=")[2])
+                base_dir = Path(argv[argv.index("--collect-base") + 1])
+                destination.mkdir()
+                shutil.copytree(base_dir, destination, dirs_exist_ok=True)
+                edits_local = edits or {}
+                for rel, content in edits_local.get("modify", {}).items():
+                    (destination / rel).write_text(content)
+                for rel, content in edits_local.get("add", {}).items():
+                    target = destination / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content)
+                for rel in edits_local.get("delete", []):
+                    (destination / rel).unlink()
+                if report is not None and "--collect-report" in argv:
+                    Path(argv[argv.index("--collect-report") + 1]).write_text(
+                        json.dumps(report if isinstance(report, dict)
+                                   else {"completed": True, "skipped": 0}) + "\n")
+                return SimpleNamespace(returncode=code)
+
+            before = snapshot(project)
+            saved_argv = sys.argv
+            saved_env = dict(os.environ)
+            saved_load = agent.load
+            saved_subprocess = agent.subprocess
+            saved_confirm = agent.confirm_apply
+            saved_sources = agent.sources
+            saved_instructions = agent.instructions
+            saved_rmtree = shutil.rmtree
+            saved_show = agent.show_diff
+            out = io.StringIO()
+            err = io.StringIO()
+            try:
+                os.environ["HOME"] = str(home)
+                os.environ["XDG_STATE_HOME"] = str(state)
+                if tmpdir is not None:
+                    os.environ["TMPDIR"] = str(tmpdir)
+                agent.load = fake_load
+                agent.subprocess = SimpleNamespace(run=fake_run)
+                agent.sources = lambda: "sources\n"
+                agent.instructions = lambda: "skill\n"
+                if confirm is not None:
+                    agent.confirm_apply = confirm
+                if rmtree_fail:
+                    def failing_rmtree(path, *args, **kwargs):
+                        if Path(path).parent == state / "9craft" / "results":
+                            raise OSError(5, "injected cleanup failure")
+                        return saved_rmtree(path, *args, **kwargs)
+                    shutil.rmtree = failing_rmtree
+                if show_diff_fail:
+                    agent.show_diff = lambda path: False
+                sys.argv = ["boot/agent", "--project", str(project)]
+                if use_out:
+                    sys.argv += ["--out", str(export)]
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    result_code = agent.main()
+            finally:
+                sys.argv = saved_argv
+                os.environ.clear()
+                os.environ.update(saved_env)
+                agent.load = saved_load
+                agent.subprocess = saved_subprocess
+                agent.confirm_apply = saved_confirm
+                agent.sources = saved_sources
+                agent.instructions = saved_instructions
+                agent.show_diff = saved_show
+                shutil.rmtree = saved_rmtree
+            return SimpleNamespace(base=base, project=project, state=state,
+                                   export=export, code=result_code,
+                                   out=out.getvalue(), err=err.getvalue(),
+                                   before=before, after=snapshot(project),
+                                   launched=launched)
+
+        edits = {"modify": {"a.c": "new\n"},
+                 "add": {"added.c": "added\n"},
+                 "delete": ["gone.c"]}
+        display_fail = run_agent(
+            "display-fail", edits=edits, show_diff_fail=True,
+            confirm=lambda target: (_ for _ in ()).throw(
+                AssertionError("prompted after display failure")))
+        check("agent apply: a failed diff display refuses to prompt or apply and keeps "
+              "the result",
+              display_fail.code != 0 and display_fail.after == display_fail.before
+              and "could not display diff" in display_fail.err
+              and len(list((display_fail.state / "9craft" / "results").iterdir())) == 1,
+              f"{display_fail.code} {display_fail.out[-1000:]} "
+              f"{display_fail.err[-1000:]}")
+        non_tty = run_agent("non-tty", edits=edits)
+        stored = sorted((non_tty.state / "9craft/results").iterdir())
+        check("agent apply: a non-interactive default run never applies and keeps "
+              "the result",
+              non_tty.code == 0 and non_tty.after == non_tty.before
+              and "no interactive terminal" in non_tty.err
+              and "--- a/a.c" in non_tty.out
+              and "result: " in non_tty.out and "diff: " in non_tty.out
+              and len(stored) == 1 and (stored[0] / "project" / "a.c").read_text()
+              == "new\n",
+              f"{non_tty.code} {non_tty.out[-1000:]} {non_tty.err[-1000:]} {stored}")
+        declined = run_agent("declined", edits=edits,
+                             confirm=lambda target: False)
+        check("agent apply: no leaves the project unchanged and preserves the result",
+              declined.code == 0 and declined.after == declined.before
+              and "not applied" in declined.err
+              and "result: " in declined.out
+              and len(list((declined.state / "9craft/results").iterdir())) == 1,
+              f"{declined.code} {declined.err[-1000:]}")
+        exported = run_agent("export", edits=edits, use_out=True,
+                             confirm=lambda target: (_ for _ in ()).throw(
+                                 AssertionError("export-only prompted")))
+        check("agent apply: --out is export-only and never prompts or modifies DIR",
+              exported.code == 0 and exported.after == exported.before
+              and "result: " in exported.out and "diff: " in exported.out
+              and (exported.export / "project" / "a.c").read_text() == "new\n"
+              and (exported.export / "project" / "added.c").exists()
+              and not (exported.export / "project" / "gone.c").exists()
+              and (exported.export / "diff").is_file(),
+              f"{exported.code} {exported.out[-1000:]} {exported.err[-1000:]}")
+        incomplete = run_agent(
+            "incomplete", edits={"delete": ["gone.c"]},
+            report={"completed": True, "skipped": 1},
+            confirm=lambda target: True)
+        check("agent apply: skipped or capped collection refuses apply even with yes",
+              incomplete.code != 0 and incomplete.after == incomplete.before
+              and "skipped" in incomplete.err
+              and len(list((incomplete.state / "9craft/results").iterdir())) == 1,
+              f"{incomplete.code} {incomplete.err[-1000:]}")
+        missing = run_agent(
+            "missing-report", edits={"modify": {"a.c": "new\n"}}, report=None,
+            confirm=lambda target: True)
+        check("agent apply: a missing collection report refuses apply and keeps result",
+              missing.code != 0 and missing.after == missing.before
+              and "collection status" in missing.err
+              and len(list((missing.state / "9craft/results").iterdir())) == 1,
+              f"{missing.code} {missing.err[-1000:]}")
+        applied = run_agent("applied", edits=edits,
+                            confirm=lambda target: True)
+        check("agent apply: yes applies changes, including deletes, and removes the "
+              "collected result",
+              applied.code == 0
+              and (applied.project / "a.c").read_text() == "new\n"
+              and (applied.project / "added.c").read_text() == "added\n"
+              and not (applied.project / "gone.c").exists()
+              and (applied.project / "keep.c").read_text() == "keep\n"
+              and list((applied.state / "9craft/results").iterdir()) == []
+              and "applied" in applied.out,
+              f"{applied.code} {applied.out[-1000:]} {applied.err[-1000:]} "
+              f"{list((applied.state / '9craft/results').iterdir())}")
+        cleanup = run_agent("cleanup-fail", edits=edits, confirm=lambda target: True,
+                            rmtree_fail=True)
+        check("agent apply: cleanup failure is reported honestly and keeps the result",
+              cleanup.code != 0
+              and (cleanup.project / "a.c").read_text() == "new\n"
+              and (cleanup.project / "added.c").exists()
+              and "could not remove collected result" in cleanup.err
+              and "result: " in cleanup.out
+              and len(list((cleanup.state / "9craft/results").iterdir())) == 1,
+              f"{cleanup.code} {cleanup.out[-1000:]} {cleanup.err[-1000:]}")
+        noop = run_agent("noop", edits=None,
+                         confirm=lambda target: (_ for _ in ()).throw(
+                             AssertionError("no-op prompted")))
+        check("agent apply: a complete no-op does not prompt and removes its temp result",
+              noop.code == 0 and noop.after == noop.before
+              and "no changes to apply" in noop.out
+              and list((noop.state / "9craft/results").iterdir()) == [],
+              f"{noop.code} {noop.out[-1000:]} {noop.err[-1000:]}")
+        def mutate_result(name, action):
+            def confirm(target):
+                stored = next((root / name / "state" / "9craft" / "results").iterdir())
+                action(stored / "project")
+                return True
+            return confirm
+        changed_result = run_agent(
+            "result-change", edits=edits,
+            confirm=mutate_result("result-change",
+                                  lambda p: (p / "a.c").write_text("unreviewed\n")))
+        check("agent apply: result content changed during confirmation refuses all "
+              "writes and keeps the result",
+              changed_result.code != 0
+              and changed_result.after == changed_result.before
+              and "after review" in changed_result.err
+              and len(list((changed_result.state / "9craft" / "results").iterdir())) == 1,
+              f"{changed_result.code} {changed_result.err[-1000:]}")
+        changed_structure = run_agent(
+            "result-structure", edits=edits,
+            confirm=mutate_result("result-structure",
+                                  lambda p: (p / "extra.c").write_text("extra\n")))
+        check("agent apply: result structure changed during confirmation refuses all "
+              "writes and keeps the result",
+              changed_structure.code != 0
+              and changed_structure.after == changed_structure.before
+              and "structure changed after review" in changed_structure.err
+              and len(list((changed_structure.state / "9craft" / "results").iterdir()))
+              == 1,
+              f"{changed_structure.code} {changed_structure.err[-1000:]}")
+        real_tmp = root / "real-tmp"
+        real_tmp.mkdir()
+        hidden_tmp = root / ".cache" / "tmp"
+        hidden_tmp.parent.mkdir()
+        hidden_tmp.symlink_to(real_tmp)
+        tmp_case = run_agent(
+            "tmpdir-hidden", edits=edits, tmpdir=hidden_tmp,
+            validate_stage=True, confirm=lambda target: True)
+        check("agent apply: hidden symlink TMPDIR does not break trusted scratch "
+              "staging",
+              tmp_case.code == 0
+              and (tmp_case.project / "a.c").read_text() == "new\n"
+              and "applied" in tmp_case.out,
+              f"{tmp_case.code} {tmp_case.out[-1000:]} {tmp_case.err[-1000:]}")
+        for label, action in (
+                ("edit", lambda p: (p / "a.c").write_text("host-edit\n")),
+                ("create", lambda p: (p / "added.c").write_text("host-added\n")),
+                ("delete", lambda p: (p / "gone.c").unlink())):
+            project_path = root / f"pending-{label}" / "project"
+
+            def pending_confirm(target, action=action, project_path=project_path):
+                action(project_path)
+                return True
+
+            pending = run_agent(f"pending-{label}", edits=edits,
+                                confirm=pending_confirm)
+            expected_a = ("host-edit\n" if label == "edit" else "old\n")
+            expected_added = label == "create"
+            expected_gone = label != "delete"
+            check(f"agent apply: host {label} while confirmation is pending conflicts "
+                  "with zero writes",
+                  pending.code != 0
+                  and "conflict" in pending.err
+                  and (pending.project / "a.c").read_text() == expected_a
+                  and (pending.project / "added.c").exists() == expected_added
+                  and (pending.project / "gone.c").exists() == expected_gone
+                  and (label != "create"
+                       or (pending.project / "added.c").read_text() == "host-added\n")
+                  and len(list((pending.state / "9craft/results").iterdir())) == 1,
+                  f"{pending.code} {pending.err[-1000:]} {snapshot(pending.project)}")
+
+
+def persistence_apply_pty():
+    persist = load_boot("persist.py")
+    with tempfile.TemporaryDirectory(prefix="9craft-agent-pty-") as scratch:
+        root = Path(scratch)
+        launcher = root / "launch_agent.py"
+        launcher.write_text(
+            "import importlib.machinery, importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "from types import SimpleNamespace\n"
+            "checkout = Path(sys.argv[1])\n"
+            "config = json.loads(Path(sys.argv[2]).read_text())\n"
+            "def load(name):\n"
+            "    sys.dont_write_bytecode = True\n"
+            "    loader = importlib.machinery.SourceFileLoader(\n"
+            "        name, str(checkout / 'boot' / name))\n"
+            "    module = importlib.util.module_from_spec(\n"
+            "        importlib.util.spec_from_loader(loader.name, loader))\n"
+            "    loader.exec_module(module)\n"
+            "    return module\n"
+            "persist = load('persist.py')\n"
+            "agent = load('agent')\n"
+            "pins = SimpleNamespace(source=lambda: 's', PIN='p',\n"
+            "                       archive=lambda: 'a', SHA256='h', VERSION='v')\n"
+            "def fake_load(name):\n"
+            "    return persist if name == 'persist.py' else pins\n"
+            "agent.load = fake_load\n"
+            "agent.sources = lambda: 'sources\\n'\n"
+            "agent.instructions = lambda: 'skill\\n'\n"
+            "def fake_run(argv, **kwargs):\n"
+            "    dest = Path(argv[argv.index('--collect') + 1].partition('=')[2])\n"
+            "    base = Path(argv[argv.index('--collect-base') + 1])\n"
+            "    dest.mkdir()\n"
+            "    import shutil\n"
+            "    shutil.copytree(base, dest, dirs_exist_ok=True)\n"
+            "    edits = config.get('edits', {})\n"
+            "    for rel, content in edits.get('modify', {}).items():\n"
+            "        (dest / rel).write_text(content)\n"
+            "    for rel, content in edits.get('add', {}).items():\n"
+            "        target = dest / rel\n"
+            "        target.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        target.write_text(content)\n"
+            "    for rel in edits.get('delete', []):\n"
+            "        target = dest / rel\n"
+            "        if target.is_dir() and not target.is_symlink():\n"
+            "            shutil.rmtree(target)\n"
+            "        else:\n"
+            "            target.unlink()\n"
+            "    report = config.get('report', {'completed': True, 'skipped': 0})\n"
+            "    if '--collect-report' in argv and report is not None:\n"
+            "        Path(argv[argv.index('--collect-report') + 1]).write_text(\n"
+            "            json.dumps(report) + '\\n')\n"
+            "    return SimpleNamespace(returncode=config.get('returncode', 0))\n"
+            "agent.subprocess = SimpleNamespace(run=fake_run)\n"
+            "sys.argv = ['boot/agent', '--project', config['project'],\n"
+            "            *config.get('args', [])]\n"
+            "sys.exit(agent.main())\n")
+        launcher.chmod(0o755)
+
+        def setup(name, edits, report="complete", returncode=0, use_out=False):
+            base = root / name
+            project = base / "project"
+            project.mkdir(parents=True)
+            (project / "a.c").write_text("old\n")
+            (project / "gone.c").write_text("gone\n")
+            home = base / "home"
+            key = home / ".config/sops-nix/secrets/ai/opencode_go_api_key"
+            key.parent.mkdir(parents=True)
+            key.write_text("fake-key\n")
+            state = base / "state"
+            state.mkdir()
+            export = base / "export"
+            config = {"project": str(project), "edits": edits,
+                      "returncode": returncode}
+            if report != "complete":
+                config["report"] = report
+            if use_out:
+                config["args"] = ["--out", str(export)]
+            config_path = base / "config.json"
+            config_path.write_text(json.dumps(config))
+            env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state))
+            return SimpleNamespace(base=base, project=project, home=home,
+                                   state=state, export=export,
+                                   config_path=config_path, env=env,
+                                   before=snapshot(project))
+
+        def run_pty(case, answer=None, after_prompt=None, timeout=20):
+            pid, master = pty.fork()
+            if pid == 0:
+                try:
+                    os.execve(sys.executable,
+                              [sys.executable, str(launcher), str(CHECKOUT),
+                               str(case.config_path)], case.env)
+                except BaseException:
+                    os._exit(127)
+            output = b""
+            sent = answer is None
+            deadline = time.monotonic() + timeout
+            status = None
+            try:
+                while time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.05)[0]:
+                        try:
+                            chunk = os.read(master, 65536)
+                        except OSError:
+                            chunk = b""
+                        if chunk:
+                            output += chunk
+                    if not sent and b"Type yes to apply" in output:
+                        if after_prompt is not None:
+                            after_prompt()
+                        os.write(master, answer)
+                        sent = True
+                    try:
+                        done, wait_status = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        done, wait_status = pid, 0
+                    if done:
+                        status = wait_status
+                        break
+                if status is None:
+                    os.kill(pid, signal.SIGKILL)
+                    _, status = os.waitpid(pid, 0)
+                    raise AssertionError(
+                        "PTY child timed out: "
+                        + output.decode(errors="replace")[-2000:])
+                while select.select([master], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk
+            finally:
+                os.close(master)
+            return os.waitstatus_to_exitcode(status), output.decode(
+                "utf-8", "replace")
+
+        edits = {"modify": {"a.c": "new\n"},
+                 "add": {"added.c": "added\n"},
+                 "delete": ["gone.c"]}
+        for code in (0, 1, 2):
+            case = setup(f"yes-{code}", edits, returncode=code)
+            exit_code, text = run_pty(case, answer=b"yes\n")
+            check(f"agent PTY: yes applies after interactive exit with status {code}",
+                  exit_code == code
+                  and (case.project / "a.c").read_text() == "new\n"
+                  and (case.project / "added.c").read_text() == "added\n"
+                  and not (case.project / "gone.c").exists()
+                  and list((case.state / "9craft/results").iterdir()) == []
+                  and "Type yes to apply" in text
+                  and "--- a/a.c" in text and "+++ b/added.c" in text
+                  and "applied 3 change(s)" in text,
+                  f"{exit_code} {text[-2000:]}")
+        case = setup("no", edits)
+        exit_code, text = run_pty(case, answer=b"no\n")
+        stored = list((case.state / "9craft/results").iterdir())
+        check("agent PTY: no leaves the project unchanged and preserves the result",
+              exit_code == 0 and snapshot(case.project) == case.before
+              and "Type yes to apply" in text and "not applied" in text
+              and len(stored) == 1 and (stored[0] / "project" / "a.c").read_text()
+              == "new\n",
+              f"{exit_code} {text[-2000:]} {stored}")
+        case = setup("eof", edits)
+        exit_code, text = run_pty(case, answer=b"\x04")
+        check("agent PTY: EOF leaves the project unchanged and preserves the result",
+              exit_code == 0 and snapshot(case.project) == case.before
+              and "Type yes to apply" in text and "not applied" in text
+              and len(list((case.state / "9craft/results").iterdir())) == 1,
+              f"{exit_code} {text[-2000:]}")
+        case = setup("result-change", edits)
+
+        def after_result(case=case):
+            stored = next((case.state / "9craft" / "results").iterdir())
+            (stored / "project" / "a.c").write_text("unreviewed\n")
+
+        exit_code, text = run_pty(case, answer=b"yes\n", after_prompt=after_result)
+        stored = list((case.state / "9craft" / "results").iterdir())
+        check("agent PTY: collected result change while confirmation is pending "
+              "conflicts with zero writes",
+              exit_code != 0 and snapshot(case.project) == case.before
+              and "after review" in text and len(stored) == 1
+              and (stored[0] / "project" / "a.c").read_text() == "unreviewed\n",
+              f"{exit_code} {text[-2000:]} {stored}")
+        for label, action, expected_a, expected_added, expected_gone in (
+                ("edit", lambda p: (p / "a.c").write_text("host-edit\n"),
+                 "host-edit\n", False, True),
+                ("create", lambda p: (p / "added.c").write_text("host-added\n"),
+                 "old\n", True, True),
+                ("delete", lambda p: (p / "gone.c").unlink(),
+                 "old\n", False, False)):
+            case = setup(f"pending-{label}", edits)
+
+            def after(case=case, action=action):
+                action(case.project)
+
+            exit_code, text = run_pty(case, answer=b"yes\n", after_prompt=after)
+            check(f"agent PTY: host {label} while confirmation is pending conflicts "
+                  "with zero writes",
+                  exit_code != 0
+                  and "conflict" in text
+                  and (case.project / "a.c").read_text() == expected_a
+                  and ((case.project / "added.c").exists() == expected_added)
+                  and ((case.project / "gone.c").exists() == expected_gone)
+                  and len(list((case.state / "9craft/results").iterdir())) == 1,
+                  f"{exit_code} {text[-2000:]} {snapshot(case.project)}")
+        case = setup("incomplete",
+                     {"modify": {"a.c": "new\n"}, "delete": ["gone.c"]},
+                     report={"completed": True, "skipped": 1})
+        exit_code, text = run_pty(case, answer=b"yes\n")
+        check("agent PTY: incomplete collection refuses apply without prompting",
+              exit_code != 0 and snapshot(case.project) == case.before
+              and "Type yes to apply" not in text
+              and "not applying" in text and "skipped 1" in text
+              and len(list((case.state / "9craft/results").iterdir())) == 1,
+              f"{exit_code} {text[-2000:]}")
+        case = setup("export", edits, use_out=True)
+        exit_code, text = run_pty(case, answer=b"yes\n")
+        check("agent PTY: --out stays export-only even on an interactive terminal",
+              exit_code == 0 and snapshot(case.project) == case.before
+              and "Type yes to apply" not in text
+              and (case.export / "project" / "a.c").read_text() == "new\n"
+              and (case.export / "diff").is_file(),
+              f"{exit_code} {text[-2000:]}")
+        case = setup("non-tty", edits)
+        done = subprocess.run(
+            [sys.executable, str(launcher), str(CHECKOUT), str(case.config_path)],
+            input="yes\n", capture_output=True, text=True, env=case.env)
+        check("agent non-TTY: piped yes never applies and preserves the result",
+              done.returncode == 0 and snapshot(case.project) == case.before
+              and "Type yes to apply" not in done.stdout
+              and "no interactive terminal" in done.stderr
+              and len(list((case.state / "9craft/results").iterdir())) == 1,
+              f"{done.returncode} {done.stdout[-1000:]} {done.stderr[-1000:]}")
 
 
 def llm_guest():
@@ -2042,7 +2894,11 @@ def main():
         relay_limits()
         kbmap_limits()
         persistence_copy()
+        persistence_apply()
+        persistence_apply_conflicts()
         persistence_agent()
+        persistence_agent_apply()
+        persistence_apply_pty()
         persistence_guest(runs)
         persistence_git_guest(runs)
         llm_guest()

@@ -8,7 +8,9 @@ trees, never Git, and escapes terminal control characters.
 """
 import difflib
 import errno
+import hashlib
 import os
+import secrets
 import shutil
 import stat
 import time
@@ -49,6 +51,232 @@ def host_project_path(path):
         if prefix.is_symlink():
             raise ValueError("must not contain symlinks")
     return Path(os.path.normpath(absolute))
+
+
+def check_stage_location(path, checkout, home=None):
+    checkout = Path(checkout)
+    home = Path.home() if home is None else Path(home)
+    if path.is_relative_to(checkout) or checkout.is_relative_to(path) \
+            or home.is_relative_to(path):
+        raise ValueError("must be outside the checkout and must not contain "
+                         "it or the home directory")
+    return path
+
+
+def project_source_path(source, checkout, home=None):
+    path = host_project_path(source)
+    check_stage_location(path, checkout, home)
+    if any(part.startswith(".") for part in path.parts):
+        raise ValueError("must not contain dot-prefixed path components")
+    return path
+
+
+class Entry:
+    __slots__ = ("kind", "mode", "dev", "ino", "nlink", "size",
+                 "mtime_ns", "ctime_ns", "uid", "gid")
+
+    def __init__(self, kind, mode, dev, ino, nlink, size,
+                 mtime_ns=0, ctime_ns=0, uid=0, gid=0):
+        self.kind = kind
+        self.mode = mode
+        self.dev = dev
+        self.ino = ino
+        self.nlink = nlink
+        self.size = size
+        self.mtime_ns = mtime_ns
+        self.ctime_ns = ctime_ns
+        self.uid = uid
+        self.gid = gid
+
+
+class Baseline:
+    __slots__ = ("root", "entries", "root_entry")
+
+    def __init__(self, root, entries, root_entry):
+        self.root = root
+        self.entries = entries
+        self.root_entry = root_entry
+
+
+class ApplyResult:
+    __slots__ = ("applied", "conflicts", "error")
+
+    def __init__(self):
+        self.applied = []
+        self.conflicts = []
+        self.error = None
+
+
+class _Conflict(Exception):
+    pass
+
+
+def _entry_from_stat(info, size=0):
+    return Entry("file" if stat.S_ISREG(info.st_mode) else
+                 "dir" if stat.S_ISDIR(info.st_mode) else "other",
+                 stat.S_IMODE(info.st_mode) & 0o777,
+                 info.st_dev, info.st_ino, info.st_nlink, size,
+                 info.st_mtime_ns, info.st_ctime_ns,
+                 info.st_uid, info.st_gid)
+
+
+def _open_root_dir(path):
+    absolute = Path(os.path.abspath(os.fsdecode(path)))
+    fd = os.open(absolute.anchor or "/",
+                 os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in absolute.parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                            dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _snapshot_error(rel, message):
+    return OSError(errno.EINVAL, f"{display_rel(rel)}: {message}")
+
+
+def _copy_snapshot_file(srcfd, outfd, name, rel, info, entries):
+    source = os.open(name, os.O_RDONLY | O_FLAGS, dir_fd=srcfd)
+    try:
+        before = os.fstat(source)
+        if not stat.S_ISREG(before.st_mode) \
+                or (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino):
+            raise _snapshot_error(rel, "changed during snapshot")
+        entry = _entry_from_stat(before, before.st_size)
+        target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_FLAGS,
+                         0o600, dir_fd=outfd)
+        try:
+            copied = 0
+            while True:
+                chunk = os.read(source, 65536)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(target, view):]
+            after = os.fstat(source)
+            fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size",
+                      "st_mtime_ns", "st_ctime_ns")
+            if any(getattr(before, field) != getattr(after, field)
+                   for field in fields) or copied != before.st_size:
+                raise _snapshot_error(rel, "changed during snapshot")
+            os.fchmod(target, entry.mode)
+        finally:
+            os.close(target)
+        entries[rel] = entry
+    finally:
+        os.close(source)
+
+
+def _snapshot_dir(srcfd, outfd, prefix, entries):
+    try:
+        with os.scandir(srcfd) as listing:
+            names = sorted(os.fsencode(entry.name) for entry in listing)
+    except OSError as error:
+        raise _snapshot_error(prefix, "cannot read directory: "
+                              + _strerror(error))
+    for name in names:
+        rel = prefix + (name,)
+        if name in (b".", b"..") or b"/" in name or b"\0" in name:
+            raise _snapshot_error(rel, "invalid name")
+        if name == b".git":
+            continue
+        try:
+            info = os.stat(name, dir_fd=srcfd, follow_symlinks=False)
+        except OSError as error:
+            raise _snapshot_error(rel, "cannot stat: " + _strerror(error))
+        if name == b".gitignore" and not stat.S_ISREG(info.st_mode):
+            raise _snapshot_error(rel, ".gitignore is not a regular file")
+        if name.startswith(b".") and name != b".gitignore":
+            raise _snapshot_error(rel, "hidden name not allowed")
+        if stat.S_ISLNK(info.st_mode):
+            raise _snapshot_error(rel, "symlink not allowed")
+        if stat.S_ISDIR(info.st_mode):
+            entry = _entry_from_stat(info)
+            entries[rel] = entry
+            try:
+                os.mkdir(name, 0o700, dir_fd=outfd)
+                child_out = os.open(name,
+                                    os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                                    dir_fd=outfd)
+            except OSError as error:
+                raise _snapshot_error(rel, "cannot create directory: "
+                                      + _strerror(error))
+            try:
+                os.fchmod(child_out, 0o700)
+                try:
+                    child_src = os.open(name,
+                                        os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                                        dir_fd=srcfd)
+                except OSError as error:
+                    raise _snapshot_error(rel, "cannot open directory: "
+                                          + _strerror(error))
+                try:
+                    current = os.fstat(child_src)
+                    if not stat.S_ISDIR(current.st_mode) \
+                            or (current.st_dev, current.st_ino) \
+                            != (info.st_dev, info.st_ino):
+                        raise _snapshot_error(rel, "changed during snapshot")
+                    _snapshot_dir(child_src, child_out, rel, entries)
+                    current = os.fstat(child_src)
+                    if (current.st_dev, current.st_ino) \
+                            != (info.st_dev, info.st_ino):
+                        raise _snapshot_error(rel, "changed during snapshot")
+                finally:
+                    os.close(child_src)
+                os.fchmod(child_out, entry.mode)
+            finally:
+                os.close(child_out)
+        elif stat.S_ISREG(info.st_mode):
+            _copy_snapshot_file(srcfd, outfd, name, rel, info, entries)
+        else:
+            raise _snapshot_error(rel, "special file not allowed")
+
+
+def _discard_tree(path):
+    path = os.fsencode(path)
+    for root, dirs, files in os.walk(path):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def capture_baseline(source, dest):
+    """Snapshot the project that will be staged, omitting .git entries."""
+    source = Path(os.path.abspath(os.fsdecode(source)))
+    if _has_git_component(source):
+        raise OSError(errno.EINVAL, "source path contains .git")
+    dest_bytes = os.fsencode(dest)
+    os.mkdir(dest_bytes, 0o700)
+    entries = {}
+    try:
+        srcfd = _open_root_dir(source)
+        try:
+            info = os.fstat(srcfd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise OSError(errno.ENOTDIR, "source is not a directory")
+            root_entry = _entry_from_stat(info)
+            outfd = os.open(dest_bytes, os.O_RDONLY | os.O_DIRECTORY | O_FLAGS)
+            try:
+                os.fchmod(outfd, 0o700)
+                _snapshot_dir(srcfd, outfd, (), entries)
+            finally:
+                os.close(outfd)
+            os.chmod(dest_bytes, root_entry.mode)
+        finally:
+            os.close(srcfd)
+    except BaseException:
+        _discard_tree(dest_bytes)
+        raise
+    return Baseline(Path(dest), entries, root_entry)
 
 
 def _escaped(data, path=False, keep_tab=False):
@@ -362,25 +590,25 @@ def collect(source, dest, exec_base=None, skip_git=False):
     return report
 
 
-def _tree_files(root, label, skipped, skip_git=False):
-    files = {}
+def _scan_tree(root, label, skipped, skip_git=False):
+    entries = {}
     if skip_git and _has_git_component(root):
         skipped.append(((), f"{label}: reserved .git path"))
-        return files
+        return entries
     try:
         root_fd = os.open(os.fsencode(root),
                           os.O_RDONLY | os.O_DIRECTORY | O_FLAGS)
     except OSError as error:
         skipped.append(((), f"{label}: {_strerror(error)}"))
-        return files
+        return entries
 
     def walk(fd, prefix, depth):
         if depth > DIFF_MAX_DEPTH:
             skipped.append((prefix, f"{label}: depth limit {DIFF_MAX_DEPTH} reached"))
             return
         try:
-            with os.scandir(fd) as entries:
-                for entry in entries:
+            with os.scandir(fd) as listing:
+                for entry in listing:
                     name = os.fsencode(entry.name)
                     rel = prefix + (name,)
                     if name in (b".", b"..") or b"/" in name or b"\0" in name:
@@ -394,6 +622,7 @@ def _tree_files(root, label, skipped, skip_git=False):
                         skipped.append((rel, f"{label}: cannot stat: {_strerror(error)}"))
                         continue
                     if stat.S_ISDIR(info.st_mode):
+                        entries[rel] = _entry_from_stat(info)
                         try:
                             child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
                                             dir_fd=fd)
@@ -406,7 +635,7 @@ def _tree_files(root, label, skipped, skip_git=False):
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(info.st_mode):
-                        files[rel] = info.st_size
+                        entries[rel] = _entry_from_stat(info, info.st_size)
                     else:
                         skipped.append((rel, f"{label}: non-regular entry"))
         except OSError as error:
@@ -417,7 +646,7 @@ def _tree_files(root, label, skipped, skip_git=False):
         walk(root_fd, (), 0)
     finally:
         os.close(root_fd)
-    return files
+    return entries
 
 
 def _open_regular(root, rel):
@@ -517,16 +746,22 @@ def _unified(original, result, rel, added=False, deleted=False):
 def diff_trees(original, result, skip_git=False):
     """Return (diff_text, skipped) comparing original and result trees."""
     skipped = []
-    before = _tree_files(original, "original", skipped, skip_git=skip_git)
-    after = _tree_files(result, "result", skipped, skip_git=skip_git)
+    before = _scan_tree(original, "original", skipped, skip_git=skip_git)
+    after = _scan_tree(result, "result", skipped, skip_git=skip_git)
     lines = []
     for rel in sorted(set(before) | set(after)):
         name = display_rel(rel)
-        in_before = rel in before
-        in_after = rel in after
-        if in_before and in_after:
-            old_size = before[rel]
-            new_size = after[rel]
+        old = before.get(rel)
+        new = after.get(rel)
+        if old is not None and new is not None:
+            if old.kind != new.kind:
+                lines.append(f"Type changed: a/{name} ({old.kind}) to "
+                             f"b/{name} ({new.kind})\n")
+                continue
+            if old.kind == "dir":
+                continue
+            old_size = old.size
+            new_size = new.size
             if old_size == new_size:
                 try:
                     if _same_stream(original, result, rel):
@@ -540,50 +775,56 @@ def diff_trees(original, result, skip_git=False):
                              f"{old_size} -> {new_size} bytes)\n")
                 continue
             try:
-                old = _read_limited(original, rel, DIFF_MAX_FILE)
-                new = _read_limited(result, rel, DIFF_MAX_FILE)
+                old_data = _read_limited(original, rel, DIFF_MAX_FILE)
+                new_data = _read_limited(result, rel, DIFF_MAX_FILE)
             except OSError as error:
                 skipped.append((rel, "cannot read: " + _strerror(error)))
                 lines.append(f"Binary files a/{name} and b/{name} differ\n")
                 continue
-            if len(old) > DIFF_MAX_FILE or len(new) > DIFF_MAX_FILE:
+            if len(old_data) > DIFF_MAX_FILE or len(new_data) > DIFF_MAX_FILE:
                 lines.append(f"Files a/{name} and b/{name} differ (too large to diff)\n")
-            elif b"\0" in old or b"\0" in new:
+            elif b"\0" in old_data or b"\0" in new_data:
                 lines.append(f"Binary files a/{name} and b/{name} differ\n")
             else:
-                lines.extend(_unified(old, new, rel))
-        elif in_after:
-            size = after[rel]
+                lines.extend(_unified(old_data, new_data, rel))
+        elif new is not None:
+            if new.kind == "dir":
+                lines.append(f"Directory b/{name} added\n")
+                continue
+            size = new.size
             if size > DIFF_MAX_FILE:
                 lines.append(f"Files /dev/null and b/{name} differ "
                              f"(too large to diff: {size} bytes)\n")
                 continue
             try:
-                new = _read_limited(result, rel, DIFF_MAX_FILE)
+                new_data = _read_limited(result, rel, DIFF_MAX_FILE)
             except OSError as error:
                 skipped.append((rel, "cannot read: " + _strerror(error)))
                 lines.append(f"Binary files /dev/null and b/{name} differ\n")
                 continue
-            if b"\0" in new:
+            if b"\0" in new_data:
                 lines.append(f"Binary files /dev/null and b/{name} differ\n")
             else:
-                lines.extend(_unified(b"", new, rel, added=True))
+                lines.extend(_unified(b"", new_data, rel, added=True))
         else:
-            size = before[rel]
+            if old.kind == "dir":
+                lines.append(f"Directory a/{name} deleted\n")
+                continue
+            size = old.size
             if size > DIFF_MAX_FILE:
                 lines.append(f"Files a/{name} and /dev/null differ "
                              f"(too large to diff: {size} bytes)\n")
                 continue
             try:
-                old = _read_limited(original, rel, DIFF_MAX_FILE)
+                old_data = _read_limited(original, rel, DIFF_MAX_FILE)
             except OSError as error:
                 skipped.append((rel, "cannot read: " + _strerror(error)))
                 lines.append(f"Binary files a/{name} and /dev/null differ\n")
                 continue
-            if b"\0" in old:
+            if b"\0" in old_data:
                 lines.append(f"Binary files a/{name} and /dev/null differ\n")
             else:
-                lines.extend(_unified(old, b"", rel, deleted=True))
+                lines.extend(_unified(old_data, b"", rel, deleted=True))
     return "".join(lines), skipped
 
 
@@ -607,6 +848,683 @@ def write_diff(original, result, output, skip_git=False):
     else:
         os.close(fd)
     return skipped
+
+
+def _same_fstat(left, right):
+    fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size",
+              "st_mtime_ns", "st_ctime_ns")
+    return all(getattr(left, field) == getattr(right, field)
+               for field in fields)
+
+
+def _same_fds(left, right):
+    buf_a = buf_b = b""
+    while True:
+        if not buf_a:
+            buf_a = os.read(left, 65536)
+        if not buf_b:
+            buf_b = os.read(right, 65536)
+        if not buf_a and not buf_b:
+            return True
+        if not buf_a or not buf_b:
+            return False
+        count = min(len(buf_a), len(buf_b))
+        if buf_a[:count] != buf_b[:count]:
+            return False
+        buf_a = buf_a[count:]
+        buf_b = buf_b[count:]
+
+
+def _file_digest(root, rel):
+    fd = _open_regular(root, rel)
+    try:
+        before = os.fstat(fd)
+        if before.st_nlink != 1:
+            raise OSError(errno.EINVAL, "hard link")
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+        after = os.fstat(fd)
+        if total != before.st_size or not _same_fstat(before, after):
+            raise OSError(errno.EAGAIN, "changed while reading")
+        return hasher.hexdigest(), before
+    finally:
+        os.close(fd)
+
+
+class _Plan:
+    __slots__ = ("added_files", "modified_files", "deleted_files",
+                 "added_dirs", "deleted_dirs", "digests", "result_entries")
+
+    def __init__(self):
+        self.added_files = []
+        self.modified_files = []
+        self.deleted_files = []
+        self.added_dirs = []
+        self.deleted_dirs = []
+        self.digests = {}
+        self.result_entries = {}
+
+
+def _make_plan(baseline, result, conflicts):
+    skipped = []
+    result_entries = _scan_tree(result, "result", skipped)
+    for rel, reason in skipped:
+        conflicts.append((rel, reason))
+    for rel, entry in result_entries.items():
+        if entry.kind == "file" and entry.nlink != 1:
+            conflicts.append((rel, "hard link in result"))
+        for index, name in enumerate(rel):
+            if not name.startswith(b"."):
+                continue
+            if name == b".gitignore" and index == len(rel) - 1 \
+                    and entry.kind == "file":
+                continue
+            conflicts.append((rel, "hidden or reserved guest path"))
+            break
+    for rel, base in baseline.entries.items():
+        other = result_entries.get(rel)
+        if other is not None and base.kind != other.kind:
+            conflicts.append((rel, f"type collision: {base.kind} in project, "
+                                  f"{other.kind} in result"))
+    if conflicts:
+        return None
+    plan = _Plan()
+    plan.result_entries = result_entries
+    added = set()
+    for rel, entry in result_entries.items():
+        base = baseline.entries.get(rel)
+        if entry.kind == "dir":
+            if base is None:
+                plan.added_dirs.append(rel)
+                added.add(rel)
+            continue
+        if base is None:
+            plan.added_files.append(rel)
+            continue
+        if base.kind != "file":
+            continue
+        try:
+            same = base.size == entry.size and _same_stream(baseline.root, result, rel)
+        except OSError as error:
+            conflicts.append((rel, "cannot compare: " + _strerror(error)))
+            continue
+        if not same:
+            plan.modified_files.append(rel)
+    for rel, base in baseline.entries.items():
+        if rel in result_entries:
+            continue
+        if base.kind == "file":
+            plan.deleted_files.append(rel)
+        elif base.kind == "dir":
+            plan.deleted_dirs.append(rel)
+    for rel, expected in result_entries.items():
+        if expected.kind != "file":
+            continue
+        try:
+            digest, info = _file_digest(result, rel)
+        except OSError as error:
+            conflicts.append((rel, "cannot read result: " + _strerror(error)))
+            continue
+        if (info.st_dev, info.st_ino, info.st_size,
+                stat.S_IMODE(info.st_mode) & 0o777, info.st_nlink,
+                info.st_mtime_ns, info.st_ctime_ns) != (
+                expected.dev, expected.ino, expected.size, expected.mode,
+                expected.nlink, expected.mtime_ns, expected.ctime_ns):
+            conflicts.append((rel, "result changed during planning"))
+            continue
+        plan.digests[rel] = digest
+    if conflicts:
+        return None
+    plan.added_files.sort()
+    plan.modified_files.sort()
+    plan.deleted_files.sort()
+    plan.added_dirs.sort(key=lambda rel: (len(rel), rel))
+    plan.deleted_dirs.sort(key=lambda rel: (len(rel), rel), reverse=True)
+    return plan
+
+
+def _same_dir_info(info, expected):
+    return (stat.S_ISDIR(info.st_mode)
+            and (info.st_dev, info.st_ino) == (expected.dev, expected.ino)
+            and (stat.S_IMODE(info.st_mode) & 0o777) == expected.mode
+            and info.st_uid == expected.uid and info.st_gid == expected.gid)
+
+
+def _open_parent(project, baseline, rel, created=None):
+    fd = _open_root_dir(project)
+    try:
+        info = os.fstat(fd)
+        root = baseline.root_entry
+        if not _same_dir_info(info, root):
+            raise _Conflict("project directory changed")
+        for index, part in enumerate(rel[:-1]):
+            prefix = rel[:index + 1]
+            expected = baseline.entries.get(prefix)
+            child = -1
+            try:
+                if expected is not None:
+                    if expected.kind != "dir":
+                        raise _Conflict("parent is not a directory")
+                    child = os.open(part,
+                                    os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                                    dir_fd=fd)
+                    current = os.fstat(child)
+                    if not _same_dir_info(current, expected):
+                        raise _Conflict("parent directory changed")
+                elif created is not None and prefix in created:
+                    child = os.open(part,
+                                    os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                                    dir_fd=fd)
+                    current = os.fstat(child)
+                    if not _same_dir_info(current, created[prefix]):
+                        raise _Conflict("created directory changed")
+                else:
+                    raise _Conflict("unexpected parent directory")
+            except OSError as error:
+                if child >= 0:
+                    os.close(child)
+                raise _Conflict("parent directory unavailable: "
+                                + _strerror(error))
+            except BaseException:
+                if child >= 0:
+                    os.close(child)
+                raise
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _check_absent(parent_fd, name, rel):
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise _Conflict("cannot inspect destination: " + _strerror(error))
+    raise _Conflict("destination already exists")
+
+
+def _verify_live_file_at(parent_fd, name, baseline, rel):
+    base = baseline.entries[rel]
+    if base.kind != "file":
+        raise _Conflict("not a file in baseline")
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise _Conflict("file missing")
+    except OSError as error:
+        raise _Conflict("cannot inspect file: " + _strerror(error))
+    if not stat.S_ISREG(info.st_mode):
+        raise _Conflict("not a regular file")
+    if base.nlink != 1 or info.st_nlink != 1:
+        raise _Conflict("hard link")
+    if (info.st_dev, info.st_ino) != (base.dev, base.ino):
+        raise _Conflict("file replaced")
+    if (stat.S_IMODE(info.st_mode) & 0o777) != base.mode:
+        raise _Conflict("mode changed")
+    if info.st_size != base.size:
+        raise _Conflict("content changed")
+    try:
+        fd = os.open(name, os.O_RDONLY | O_FLAGS, dir_fd=parent_fd)
+    except OSError as error:
+        raise _Conflict("cannot open file: " + _strerror(error))
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) \
+                or (opened.st_dev, opened.st_ino) != (base.dev, base.ino) \
+                or (stat.S_IMODE(opened.st_mode) & 0o777) != base.mode \
+                or opened.st_nlink != 1 or opened.st_size != base.size:
+            raise _Conflict("file changed")
+        base_fd = _open_regular(baseline.root, rel)
+        try:
+            same = _same_fds(fd, base_fd)
+        finally:
+            os.close(base_fd)
+        after = os.fstat(fd)
+        if not _same_fstat(opened, after):
+            raise _Conflict("file changed during check")
+        if not same:
+            raise _Conflict("content changed")
+    finally:
+        os.close(fd)
+
+
+def _verify_deleted_contents(fd, prefix, baseline, seen):
+    try:
+        with os.scandir(fd) as listing:
+            names = sorted(os.fsencode(entry.name) for entry in listing)
+    except OSError as error:
+        raise _Conflict("cannot read directory: " + _strerror(error))
+    for name in names:
+        rel = prefix + (name,)
+        if name in (b".", b"..") or b"/" in name or b"\0" in name:
+            raise _Conflict("invalid name")
+        base = baseline.entries.get(rel)
+        if base is None:
+            raise _Conflict(f"unexpected entry {display_rel(rel)}")
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError as error:
+            raise _Conflict("cannot inspect: " + _strerror(error))
+        seen.add(rel)
+        if base.kind == "dir":
+            if not stat.S_ISDIR(info.st_mode):
+                raise _Conflict("type changed")
+            if (info.st_dev, info.st_ino) != (base.dev, base.ino):
+                raise _Conflict("directory replaced")
+            if (stat.S_IMODE(info.st_mode) & 0o777) != base.mode:
+                raise _Conflict("directory mode changed")
+            if info.st_uid != base.uid or info.st_gid != base.gid:
+                raise _Conflict("directory owner changed")
+            try:
+                child = os.open(name,
+                                os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                                dir_fd=fd)
+            except OSError as error:
+                raise _Conflict("cannot open directory: " + _strerror(error))
+            try:
+                current = os.fstat(child)
+                if (current.st_dev, current.st_ino) != (base.dev, base.ino):
+                    raise _Conflict("directory replaced")
+                _verify_deleted_contents(child, rel, baseline, seen)
+            finally:
+                os.close(child)
+        else:
+            _verify_live_file_at(fd, name, baseline, rel)
+
+
+def _verify_deleted_dir(project, baseline, rel):
+    parent = _open_parent(project, baseline, rel)
+    try:
+        name = rel[-1]
+        try:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            raise _Conflict("directory missing")
+        except OSError as error:
+            raise _Conflict("cannot inspect directory: " + _strerror(error))
+        base = baseline.entries[rel]
+        if not stat.S_ISDIR(info.st_mode):
+            raise _Conflict("not a directory")
+        if (info.st_dev, info.st_ino) != (base.dev, base.ino):
+            raise _Conflict("directory replaced")
+        if (stat.S_IMODE(info.st_mode) & 0o777) != base.mode:
+            raise _Conflict("directory mode changed")
+        if info.st_uid != base.uid or info.st_gid != base.gid:
+            raise _Conflict("directory owner changed")
+        try:
+            fd = os.open(name,
+                         os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                         dir_fd=parent)
+        except OSError as error:
+            raise _Conflict("cannot open directory: " + _strerror(error))
+        seen = set()
+        try:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) != (base.dev, base.ino):
+                raise _Conflict("directory replaced")
+            _verify_deleted_contents(fd, rel, baseline, seen)
+        finally:
+            os.close(fd)
+        expected = {key for key in baseline.entries
+                    if key[:len(rel)] == rel and key != rel}
+        if seen != expected:
+            raise _Conflict("directory contents changed")
+    finally:
+        os.close(parent)
+
+
+def _verify_result_planned(root, rel, expected, wanted_digest):
+    try:
+        digest, info = _file_digest(root, rel)
+    except OSError as error:
+        raise _Conflict("result cannot be read: " + _strerror(error))
+    if digest != wanted_digest:
+        raise _Conflict("result content changed after review")
+    if (info.st_dev, info.st_ino, info.st_size,
+            stat.S_IMODE(info.st_mode) & 0o777, info.st_nlink,
+            info.st_mtime_ns, info.st_ctime_ns) != (
+            expected.dev, expected.ino, expected.size, expected.mode,
+            expected.nlink, expected.mtime_ns, expected.ctime_ns):
+        raise _Conflict("result changed after review")
+
+
+def _verify_result_structure(root, plan):
+    conflicts = []
+    skipped = []
+    entries = _scan_tree(root, "result", skipped)
+    for rel, reason in skipped:
+        conflicts.append((rel, reason))
+    if set(entries) != set(plan.result_entries):
+        conflicts.append((None, "result structure changed after review"))
+        return conflicts
+    for rel, expected in plan.result_entries.items():
+        actual = entries[rel]
+        if (actual.kind, actual.mode, actual.dev, actual.ino, actual.nlink,
+                actual.size, actual.mtime_ns, actual.ctime_ns) != (
+                expected.kind, expected.mode, expected.dev, expected.ino,
+                expected.nlink, expected.size, expected.mtime_ns,
+                expected.ctime_ns):
+            conflicts.append((rel, "result changed after review"))
+            continue
+        if expected.kind == "file":
+            try:
+                _verify_result_planned(root, rel, expected,
+                                       plan.digests.get(rel, ""))
+            except _Conflict as error:
+                conflicts.append((rel, str(error)))
+    return conflicts
+
+
+def _preflight(project, baseline, plan, result):
+    conflicts = _verify_result_structure(result, plan)
+    if conflicts:
+        return conflicts
+    try:
+        fd = _open_root_dir(project)
+        try:
+            info = os.fstat(fd)
+            root = baseline.root_entry
+            if not stat.S_ISDIR(info.st_mode) \
+                    or (info.st_dev, info.st_ino) != (root.dev, root.ino):
+                raise _Conflict("project directory changed")
+        finally:
+            os.close(fd)
+    except (OSError, _Conflict) as error:
+        conflicts.append((None, str(error)))
+        return conflicts
+    added_set = set(plan.added_dirs)
+    deleted_set = set(plan.deleted_dirs)
+
+    def under_new(rel):
+        return any(rel[:index] in added_set
+                   for index in range(1, len(rel)))
+
+    def under_deleted(rel):
+        return any(rel[:index] in deleted_set
+                   for index in range(1, len(rel)))
+
+    def check(rel, action):
+        try:
+            action()
+        except _Conflict as error:
+            conflicts.append((rel, str(error)))
+        except OSError as error:
+            conflicts.append((rel, _strerror(error)))
+
+    for rel in plan.added_dirs:
+        if under_new(rel):
+            continue
+        def action(rel=rel):
+            parent = _open_parent(project, baseline, rel)
+            try:
+                _check_absent(parent, rel[-1], rel)
+            finally:
+                os.close(parent)
+        check(rel, action)
+    for rel in plan.added_files:
+        if under_new(rel):
+            continue
+        def action(rel=rel):
+            parent = _open_parent(project, baseline, rel)
+            try:
+                _check_absent(parent, rel[-1], rel)
+            finally:
+                os.close(parent)
+        check(rel, action)
+    for rel in plan.modified_files:
+        def action(rel=rel):
+            parent = _open_parent(project, baseline, rel)
+            try:
+                _verify_live_file_at(parent, rel[-1], baseline, rel)
+            finally:
+                os.close(parent)
+        check(rel, action)
+    for rel in plan.deleted_files:
+        if under_deleted(rel):
+            continue
+        def action(rel=rel):
+            parent = _open_parent(project, baseline, rel)
+            try:
+                _verify_live_file_at(parent, rel[-1], baseline, rel)
+            finally:
+                os.close(parent)
+        check(rel, action)
+    for rel in plan.deleted_dirs:
+        if under_deleted(rel):
+            continue
+        def action(rel=rel):
+            _verify_deleted_dir(project, baseline, rel)
+        check(rel, action)
+    return conflicts
+
+
+def _stage_result_file(parent_fd, result, rel, expected, digest, mode):
+    try:
+        source = _open_regular(result, rel)
+    except OSError as error:
+        raise _Conflict("result cannot be opened: " + _strerror(error))
+    temp_name = b".9craft-apply-" + secrets.token_hex(8).encode()
+    temp = -1
+    created = False
+    try:
+        before = os.fstat(source)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise _Conflict("result is not a regular file")
+        if (before.st_dev, before.st_ino, before.st_size,
+                stat.S_IMODE(before.st_mode) & 0o777, before.st_nlink,
+                before.st_mtime_ns, before.st_ctime_ns) != (
+                expected.dev, expected.ino, expected.size, expected.mode,
+                expected.nlink, expected.mtime_ns, expected.ctime_ns):
+            raise _Conflict("result changed after review")
+        try:
+            temp = os.open(temp_name,
+                           os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_FLAGS,
+                           0o600, dir_fd=parent_fd)
+            created = True
+        except OSError as error:
+            raise _Conflict("cannot create temporary file: " + _strerror(error))
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(source, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise _Conflict("result file exceeds size limit")
+            hasher.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(temp, view):]
+        after = os.fstat(source)
+        if total != expected.size or hasher.hexdigest() != digest \
+                or not _same_fstat(before, after):
+            raise _Conflict("result changed after review")
+        os.fchmod(temp, mode)
+        os.close(temp)
+        temp = -1
+        return temp_name
+    except BaseException:
+        if temp >= 0:
+            os.close(temp)
+        if created:
+            try:
+                os.unlink(temp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(source)
+
+
+def plan_result(baseline, result):
+    conflicts = []
+    plan = _make_plan(baseline, result, conflicts)
+    if conflicts:
+        return None, conflicts
+    return plan, []
+
+
+def apply_result(project, baseline, result, plan=None):
+    """Preflight and apply all baseline-to-result changes to project."""
+    outcome = ApplyResult()
+    if plan is None:
+        plan, conflicts = plan_result(baseline, result)
+        if conflicts:
+            outcome.conflicts = conflicts
+            return outcome
+    outcome.conflicts = _preflight(project, baseline, plan, result)
+    if outcome.conflicts:
+        return outcome
+    if not (plan.added_files or plan.modified_files or plan.deleted_files
+            or plan.added_dirs or plan.deleted_dirs):
+        return outcome
+    created = {}
+
+    def fail(rel, error):
+        outcome.error = f"{display_rel(rel)}: {error}"
+        return outcome
+
+    for rel in plan.added_dirs:
+        try:
+            parent = _open_parent(project, baseline, rel, created)
+            try:
+                name = rel[-1]
+                _check_absent(parent, name, rel)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    raise _Conflict("destination appeared")
+                except OSError as error:
+                    raise _Conflict("cannot create directory: " + _strerror(error))
+                try:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | O_FLAGS,
+                                    dir_fd=parent)
+                except OSError as error:
+                    raise _Conflict("cannot open new directory: " + _strerror(error))
+                try:
+                    info = os.fstat(child)
+                    created[rel] = _entry_from_stat(info)
+                finally:
+                    os.close(child)
+                outcome.applied.append(("add dir", rel))
+            finally:
+                os.close(parent)
+        except (_Conflict, OSError) as error:
+            return fail(rel, error)
+
+    for rel in plan.modified_files:
+        try:
+            parent = _open_parent(project, baseline, rel, created)
+            try:
+                name = rel[-1]
+                _verify_live_file_at(parent, name, baseline, rel)
+                temp = _stage_result_file(parent, result, rel,
+                                          plan.result_entries[rel],
+                                          plan.digests[rel],
+                                          baseline.entries[rel].mode)
+                try:
+                    _verify_live_file_at(parent, name, baseline, rel)
+                    try:
+                        os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+                    except OSError as error:
+                        raise _Conflict("cannot replace file: " + _strerror(error))
+                    temp = None
+                finally:
+                    if temp is not None:
+                        try:
+                            os.unlink(temp, dir_fd=parent)
+                        except OSError:
+                            pass
+                outcome.applied.append(("modify", rel))
+            finally:
+                os.close(parent)
+        except (_Conflict, OSError) as error:
+            return fail(rel, error)
+
+    for rel in plan.added_files:
+        try:
+            parent = _open_parent(project, baseline, rel, created)
+            try:
+                name = rel[-1]
+                _check_absent(parent, name, rel)
+                temp = _stage_result_file(parent, result, rel,
+                                          plan.result_entries[rel],
+                                          plan.digests[rel], 0o600)
+                try:
+                    _check_absent(parent, name, rel)
+                    try:
+                        os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent,
+                                follow_symlinks=False)
+                    except FileExistsError:
+                        raise _Conflict("destination appeared")
+                    except OSError as error:
+                        raise _Conflict("cannot create file: " + _strerror(error))
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except OSError:
+                        pass
+                    temp = None
+                finally:
+                    if temp is not None:
+                        try:
+                            os.unlink(temp, dir_fd=parent)
+                        except OSError:
+                            pass
+                outcome.applied.append(("add", rel))
+            finally:
+                os.close(parent)
+        except (_Conflict, OSError) as error:
+            return fail(rel, error)
+
+    for rel in plan.deleted_files:
+        try:
+            parent = _open_parent(project, baseline, rel)
+            try:
+                _verify_live_file_at(parent, rel[-1], baseline, rel)
+                try:
+                    os.unlink(rel[-1], dir_fd=parent)
+                except OSError as error:
+                    raise _Conflict("cannot remove file: " + _strerror(error))
+                outcome.applied.append(("delete", rel))
+            finally:
+                os.close(parent)
+        except (_Conflict, OSError) as error:
+            return fail(rel, error)
+
+    for rel in plan.deleted_dirs:
+        try:
+            parent = _open_parent(project, baseline, rel)
+            try:
+                base = baseline.entries[rel]
+                try:
+                    info = os.stat(rel[-1], dir_fd=parent, follow_symlinks=False)
+                except OSError as error:
+                    raise _Conflict("cannot inspect directory: " + _strerror(error))
+                if not stat.S_ISDIR(info.st_mode) \
+                        or (info.st_dev, info.st_ino) != (base.dev, base.ino) \
+                        or (stat.S_IMODE(info.st_mode) & 0o777) != base.mode:
+                    raise _Conflict("directory changed")
+                try:
+                    os.rmdir(rel[-1], dir_fd=parent)
+                except OSError as error:
+                    raise _Conflict("cannot remove directory: " + _strerror(error))
+                outcome.applied.append(("delete dir", rel))
+            finally:
+                os.close(parent)
+        except (_Conflict, OSError) as error:
+            return fail(rel, error)
+    return outcome
 
 
 def results_root():

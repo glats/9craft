@@ -21,8 +21,10 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/9craft/results/TIMESTAMP by default, or
 (the unified diff against DIR); both paths are printed, and the original DIR
 is never modified.  Entries named .git (directories or gitfiles) at any depth
 are omitted when staging, collecting and diffing, without being opened or
-followed; a source path containing .git, every other dot-prefixed name
-(including .gitignore, tracked or not) and every symlink are still refused.
+followed; regular .gitignore files at any depth are kept and never
+interpreted; a source path containing .git, every other dot-prefixed name
+(including .env and any .gitignore directory, symlink or special file) and
+every symlink are still refused.
 The copy never follows links, accepts only regular files
 and directories, strips execute bits unless the same path was executable in
 DIR, caps size and entry count, and reports anything skipped.  The diff is

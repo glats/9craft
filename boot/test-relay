@@ -618,7 +618,42 @@ def relay_limits():
         dotted = outside / "dotted-repo"
         (dotted / ".git").mkdir(parents=True)
         (dotted / ".gitignore").write_text("*.o\n")
+        (dotted / ".env").write_text("DOTTED-ENV\n")
         (dotted / "keep.c").write_text("dotted\n")
+        ignored = outside / "gitignore-repo"
+        (ignored / ".git" / "objects").mkdir(parents=True)
+        (ignored / ".git" / "config").write_text("IGNORE-GIT-CANARY\n")
+        (ignored / ".gitignore").write_text("*.c\n*.o\nkeep.c\nROOT-IGNORE\n")
+        (ignored / "keep.c").write_text("ignored-root\n")
+        (ignored / "sub").mkdir()
+        (ignored / "sub" / ".gitignore").write_text("*.c\nNEST-IGNORE\n")
+        (ignored / "sub" / "keep.c").write_text("ignored-nested\n")
+        (ignored / "sub" / ".git").write_text("gitdir: /outside/worktree\n")
+        nested_env = outside / "nested-env"
+        (nested_env / "sub").mkdir(parents=True)
+        (nested_env / "sub" / ".env").write_text("NESTED-ENV\n")
+        (nested_env / "keep.c").write_text("env\n")
+        bad_ignores = []
+        for label, nested, kind in (
+                ("gitignore-dir", False, "dir"),
+                ("gitignore-dir-nested", True, "dir"),
+                ("gitignore-link", False, "link"),
+                ("gitignore-link-nested", True, "link"),
+                ("gitignore-fifo", False, "fifo"),
+                ("gitignore-fifo-nested", True, "fifo")):
+            bad = outside / label
+            parent = bad / "sub" if nested else bad
+            parent.mkdir(parents=True)
+            (bad / "keep.c").write_text("bad-ignore\n")
+            target = parent / ".gitignore"
+            if kind == "dir":
+                target.mkdir()
+                (target / "inside").write_text("inside\n")
+            elif kind == "link":
+                target.symlink_to(outside_git / "secret")
+            else:
+                os.mkfifo(target)
+            bad_ignores.append(bad)
         linked_repo = outside / "linked-repo"
         (linked_repo / ".git").mkdir(parents=True)
         (linked_repo / "bad").symlink_to(outside_git / "secret")
@@ -634,7 +669,8 @@ def relay_limits():
                      f"{outside}/plain=../x", f"{outside}/plain=/x",
                      f"{outside}/.hidden/sub=x", f"{outside}/via/sub=x",
                      f"{outside}/plain@{'0' * 40}=x",
-                     f"{outside}/archive@{'0' * 64}=x", f"{repo}=x"):
+                     f"{outside}/archive@{'0' * 64}=x", f"{repo}=x",
+                     f"{ignored}=x"):
             try:
                 module.staged(spec)
                 accepted.append(spec)
@@ -654,22 +690,30 @@ def relay_limits():
               and [target for _, _, target, _ in project_accepted]
               == [module.PurePosixPath("x")] * 3,
               str(project_accepted))
+        source, pin, target, skip_git = module.staged_project(f"{ignored}=x")
+        check("--stage-project accepts regular .gitignore files at root and nested "
+              "depth",
+              source == ignored and pin is None and skip_git
+              and target == module.PurePosixPath("x"),
+              f"{source} {pin} {target} {skip_git}")
         project_refused = []
         for spec in (f"{repo}/.git=x", f"{repo}/.git/objects=x",
                      f"{repo}/sub/.git=x", f"{gitfile}/.git=x",
                      f"{repo}/.git/../sub=x", f"{git_alias}=x",
                      f"{git_alias}/sub=x", f"{git_alias}/../sub=x",
                      f"{git_parent_alias}/sub=x", f"{repo_alias}=x",
-                     f"{repo}/keep.c=x", f"{dotted}=x", f"{linked_repo}=x",
-                     f"{repo}=../x", f"{repo}=/x", f"{CHECKOUT}=x"):
+                     f"{repo}/keep.c=x", f"{dotted}=x", f"{nested_env}=x",
+                     f"{linked_repo}=x", f"{outside}/.hidden/sub=x",
+                     f"{repo}=../x", f"{repo}=/x", f"{CHECKOUT}=x",
+                     *(f"{bad}=x" for bad in bad_ignores)):
             try:
                 module.staged_project(spec)
                 project_refused.append(spec)
             except SystemExit:
                 pass
         check("--stage-project refuses direct .git metadata paths, unnormalized "
-              "or aliased .git components, other dots, links, escapes and "
-              "non-directories",
+              "or aliased .git components, other dots, hidden paths, links, "
+              "escapes, non-regular .gitignore files and non-directories",
               not project_refused and module.staged_project(f"{repo}=x"),
               str(project_refused))
         collect_ok = module.collect_spec(
@@ -712,10 +756,10 @@ def relay_limits():
               cwd_refused and cwd_base_refused,
               f"{cwd_refused} {cwd_base_refused}")
         snapshots = {source: snapshot(source)
-                     for source in (repo, gitfile, gitsymlink)}
+                     for source in (repo, gitfile, gitsymlink, ignored)}
         copied = []
         for name, source in (("repo", repo), ("gitfile", gitfile),
-                             ("gitsymlink", gitsymlink)):
+                             ("gitsymlink", gitsymlink), ("ignored", ignored)):
             destination = outside / "copied" / name
             module.copy_stage(source, destination, skip_git=True)
             copied.append(destination)
@@ -723,8 +767,8 @@ def relay_limits():
                   for path in destination.rglob("*")
                   if path.is_file() and any(
                       marker in path.read_bytes()
-                      for marker in (b"GIT-ROOT-CANARY", b"gitdir:",
-                                     b"OUTSIDE-GIT-SECRET"))]
+                      for marker in (b"GIT-ROOT-CANARY", b"IGNORE-GIT-CANARY",
+                                     b"gitdir:", b"OUTSIDE-GIT-SECRET"))]
         check("--stage-project copies no .git directory, gitfile or symlink target",
               all(not any(path.name == ".git" for path in destination.rglob("*"))
                   and (destination / "keep.c").read_text()
@@ -732,8 +776,21 @@ def relay_limits():
                   for destination in copied)
               and not leaked
               and all(snapshot(source) == snapshots[source]
-                      for source in (repo, gitfile, gitsymlink)),
+                      for source in (repo, gitfile, gitsymlink, ignored)),
               f"{leaked} {[str(path) for path in copied]}")
+        ignore_copy = copied[3]
+        check("--stage-project copies .gitignore unchanged without interpreting "
+              "its patterns",
+              (ignore_copy / ".gitignore").read_text()
+              == "*.c\n*.o\nkeep.c\nROOT-IGNORE\n"
+              and (ignore_copy / "sub" / ".gitignore").read_text()
+              == "*.c\nNEST-IGNORE\n"
+              and (ignore_copy / "keep.c").read_text() == "ignored-root\n"
+              and (ignore_copy / "sub" / "keep.c").read_text() == "ignored-nested\n"
+              and not (ignore_copy / "sub" / ".git").exists()
+              and snapshot(ignored) == snapshots[ignored],
+              str([str(path.relative_to(ignore_copy))
+                   for path in ignore_copy.rglob("*")]))
         direct_git = outside / "direct-git"
         direct_refused = False
         try:
@@ -1092,10 +1149,15 @@ def persistence_copy():
         (git_original / "sub").mkdir()
         (git_original / "sub" / ".git").write_text("gitdir: /outside/worktree\n")
         (git_original / "sub" / "nested.c").write_text("nested-old\n")
+        (git_original / ".gitignore").write_text("*.c\nORIGINAL-IGNORE\n")
+        (git_original / "sub" / ".gitignore").write_text(
+            "*.6\nORIGINAL-NEST-IGNORE\n")
         (git_raw / "edit.c").write_text("new\n")
         (git_raw / "keep.c").write_text("same\n")
         (git_raw / "sub").mkdir()
         (git_raw / "sub" / "nested.c").write_text("nested-new\n")
+        (git_raw / ".gitignore").write_text("*.c\n*.out\nEDITED-IGNORE\n")
+        (git_raw / "sub" / ".gitignore").write_text("*.6\nEDITED-NEST-IGNORE\n")
         (git_raw / ".git").mkdir()
         (git_raw / ".git" / "config").write_text("GUEST-GIT-SECRET\n")
         (git_raw / "sub" / ".git").write_text("gitdir: /guest\n")
@@ -1104,11 +1166,19 @@ def persistence_copy():
         git_before = snapshot(git_original)
         git_text, git_skipped = persist.diff_trees(git_original, git_raw,
                                                    skip_git=True)
-        check("persist: diff omits .git directories, gitfiles and links at any depth",
+        check("persist: diff omits .git entries at any depth and includes .gitignore "
+              "edits at root and nested depth",
               "--- a/edit.c\n+++ b/edit.c" in git_text
               and "-old\n+new" in git_text
               and "sub/nested.c" in git_text
-              and ".git" not in git_text
+              and "--- a/.gitignore\n+++ b/.gitignore" in git_text
+              and "-ORIGINAL-IGNORE\n" in git_text
+              and "+EDITED-IGNORE\n" in git_text
+              and "--- a/sub/.gitignore\n+++ b/sub/.gitignore" in git_text
+              and "-ORIGINAL-NEST-IGNORE\n+EDITED-NEST-IGNORE\n" in git_text
+              and all(not line.endswith("/.git") and "/.git/" not in line
+                      for line in git_text.splitlines()
+                      if line.startswith(("--- ", "+++ ")))
               and "ORIGINAL-GIT-SECRET" not in git_text
               and "GUEST-GIT-SECRET" not in git_text
               and "gitdir:" not in git_text
@@ -1122,6 +1192,10 @@ def persistence_copy():
               (git_result / "edit.c").read_text() == "new\n"
               and (git_result / "keep.c").read_text() == "same\n"
               and (git_result / "sub" / "nested.c").read_text() == "nested-new\n"
+              and (git_result / ".gitignore").read_text()
+              == "*.c\n*.out\nEDITED-IGNORE\n"
+              and (git_result / "sub" / ".gitignore").read_text()
+              == "*.6\nEDITED-NEST-IGNORE\n"
               and not any(path.name == ".git"
                           for path in git_result.rglob("*"))
               and set(git_skipped_entries) == {".git", "sub/.git", "linked/.git"}
@@ -1180,6 +1254,9 @@ def persistence_agent():
         (project / "gone.c").write_text("gone\n")
         (project / ".git").mkdir()
         (project / ".git" / "config").write_text("AGENT-GIT-CANARY\n")
+        (project / ".gitignore").write_text("*.o\nAGENT-IGNORE-OLD\n")
+        (project / "sub").mkdir()
+        (project / "sub" / ".gitignore").write_text("*.6\nAGENT-NEST-OLD\n")
         home = root / "home"
         home.mkdir()
         key = home / ".config/sops-nix/secrets/ai/opencode_go_api_key"
@@ -1206,6 +1283,10 @@ def persistence_agent():
             (destination / "a.c").write_text("new\n")
             (destination / "gone.c").unlink()
             (destination / "added.c").write_text("added\n")
+            (destination / ".gitignore").write_text(
+                "*.o\n*.6\nAGENT-IGNORE-NEW\n")
+            (destination / "sub" / ".gitignore").write_text(
+                "*.6\nAGENT-NEST-NEW\n")
             return SimpleNamespace(returncode=0)
 
         def failing_run(argv, **kwargs):
@@ -1265,6 +1346,10 @@ def persistence_agent():
               and launched[0].count("--stage-project") == 1
               and (paths[0][0] / "a.c").read_text() == "new\n"
               and (paths[0][0] / "added.c").exists()
+              and (paths[0][0] / ".gitignore").read_text()
+              == "*.o\n*.6\nAGENT-IGNORE-NEW\n"
+              and (paths[0][0] / "sub" / ".gitignore").read_text()
+              == "*.6\nAGENT-NEST-NEW\n"
               and not any(path.name == ".git"
                           for path in paths[0][0].rglob("*")),
               str((runs, paths, launched)))
@@ -1274,14 +1359,29 @@ def persistence_agent():
               and "+++ b/added.c" in diff_text
               and "--- a/gone.c\n+++ /dev/null" in diff_text,
               diff_text)
+        check("agent: the diff includes .gitignore edits at root and nested depth",
+              "--- a/.gitignore\n+++ b/.gitignore" in diff_text
+              and "-AGENT-IGNORE-OLD\n" in diff_text
+              and "+AGENT-IGNORE-NEW\n" in diff_text
+              and "--- a/sub/.gitignore\n+++ b/sub/.gitignore" in diff_text
+              and "-AGENT-NEST-OLD\n" in diff_text
+              and "+AGENT-NEST-NEW\n" in diff_text,
+              diff_text)
         check("agent: the project diff omits the original .git tree",
-              ".git" not in diff_text and "AGENT-GIT-CANARY" not in diff_text,
+              all(not line.endswith("/.git") and "/.git/" not in line
+                  for line in diff_text.splitlines()
+                  if line.startswith(("--- ", "+++ ")))
+              and "AGENT-GIT-CANARY" not in diff_text,
               diff_text)
         check("agent: a project run never modifies the original directory",
               (project / "a.c").read_text() == "old\n"
               and (project / "gone.c").read_text() == "gone\n"
               and (project / ".git" / "config").read_text()
               == "AGENT-GIT-CANARY\n"
+              and (project / ".gitignore").read_text()
+              == "*.o\nAGENT-IGNORE-OLD\n"
+              and (project / "sub" / ".gitignore").read_text()
+              == "*.6\nAGENT-NEST-OLD\n"
               and not (project / "added.c").exists(), str(list(project.iterdir())))
         check("agent: an abnormal end with no result says so and leaves no empty result",
               missing_code == 2
@@ -1417,12 +1517,22 @@ def persistence_git_guest(runs):
         (project / "sub" / "keep.c").write_text("nested-old\n")
         (project / "sub" / ".git").write_text(
             "gitdir: /outside/worktree\nGIT-FILE-CANARY\n")
+        (project / ".gitignore").write_text(
+            "*.c\n*.o\nIGNORE-ROOT-CANARY\n")
+        (project / "sub" / ".gitignore").write_text(
+            "*.c\n*.6\nIGNORE-NEST-CANARY\n")
         before = snapshot(project)
         result = root / "result"
         program = (
             "cd /usr/glenda/project\n"
             "if(test -e .git) echo GIT-ROOT-LEAK\n"
             "if(test -e sub/.git) echo GIT-NEST-LEAK\n"
+            "if(test -f .gitignore) cat .gitignore\n"
+            "if(test -f sub/.gitignore) cat sub/.gitignore\n"
+            "echo '*.c' > .gitignore\n"
+            "echo 'IGNORE-ROOT-NEW' >> .gitignore\n"
+            "echo '*.6' > sub/.gitignore\n"
+            "echo 'IGNORE-NEST-NEW' >> sub/.gitignore\n"
             "echo changed > keep.c\n"
             "echo added > new.c\n"
             "echo nested-changed > sub/keep.c\n"
@@ -1434,11 +1544,13 @@ def persistence_git_guest(runs):
                 "--collect-base", str(project), "--collect-skip-git",
                 "--timeout", "60", "--", program]
         done = subprocess.run(argv, capture_output=True, text=True)
-        check("persist git guest: contained session with .git root and nested gitfile "
-              "edits, adds and deletes",
+        check("persist git guest: contained session with .git root, nested gitfile "
+              "and root/nested .gitignore edits, adds and deletes",
               done.returncode == 0 and "PERSIST-GIT-DONE" in done.stdout
               and "GIT-ROOT-LEAK" not in done.stdout
               and "GIT-NEST-LEAK" not in done.stdout
+              and "IGNORE-ROOT-CANARY" in done.stdout
+              and "IGNORE-NEST-CANARY" in done.stdout
               and "boot/relay: collected" in done.stderr and result.is_dir()
               and not list(runs.glob("run-*")),
               f"{done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}")
@@ -1446,8 +1558,12 @@ def persistence_git_guest(runs):
               "and unchanged",
               snapshot(project) == before, str(snapshot(project)))
         files = [path for path in result.rglob("*") if path.is_file()]
-        check("persist git guest: no .git entry or host git content reaches the result",
+        check("persist git guest: collected result has .gitignore edits and no .git",
               not any(path.name == ".git" for path in result.rglob("*"))
+              and (result / ".gitignore").read_text()
+              == "*.c\nIGNORE-ROOT-NEW\n"
+              and (result / "sub" / ".gitignore").read_text()
+              == "*.6\nIGNORE-NEST-NEW\n"
               and (result / "keep.c").read_text() == "changed\n"
               and (result / "new.c").read_text() == "added\n"
               and (result / "sub" / "keep.c").read_text() == "nested-changed\n"
@@ -1459,13 +1575,22 @@ def persistence_git_guest(runs):
         diff = root / "diff"
         diff_skipped = persist.write_diff(project, result, diff, skip_git=True)
         text = diff.read_text()
-        check("persist git guest: diff has edits, additions and deletions but no .git",
+        check("persist git guest: diff has edits, additions, deletions and "
+              ".gitignore edits but no .git entries",
               "--- a/keep.c\n+++ b/keep.c" in text
               and "-old\n+changed" in text
               and "+++ b/new.c" in text
               and "--- a/gone.c\n+++ /dev/null" in text
               and "-nested-old\n+nested-changed" in text
-              and ".git" not in text
+              and "--- a/.gitignore\n+++ b/.gitignore" in text
+              and "-IGNORE-ROOT-CANARY\n" in text
+              and "+IGNORE-ROOT-NEW\n" in text
+              and "--- a/sub/.gitignore\n+++ b/sub/.gitignore" in text
+              and "-IGNORE-NEST-CANARY\n" in text
+              and "+IGNORE-NEST-NEW\n" in text
+              and all(not line.endswith("/.git") and "/.git/" not in line
+                      for line in text.splitlines()
+                      if line.startswith(("--- ", "+++ ")))
               and "GIT-ROOT-CANARY" not in text
               and "GIT-FILE-CANARY" not in text
               and "gitdir:" not in text

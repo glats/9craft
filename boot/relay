@@ -13,9 +13,11 @@ ARCHIVE@SHA256=DEST unpacks a tar archive with that digest; --stage PATH=DEST
 copies a file or directory outside the checkout that has no symlink, and no dot
 name inside it or on its path.  --stage-project SRC=DEST does the same for a
 project directory, except that entries named .git (directories or gitfiles) at
-any depth are omitted without opening or following them; a source path
-containing .git, any other dot name, and any symlink are still refused.  DEST
-is a new path in the guest tree.  Its network is restrict=on with two forwards:
+any depth are omitted without opening or following them, and regular
+.gitignore files at any depth are copied without interpreting them; a source
+path containing .git, any other dot name, and any symlink are still refused,
+as is a non-regular .gitignore.  DEST is a new path in the guest tree.  Its
+network is restrict=on with two forwards:
 the root 9P channel of boot/exec, and 10.0.2.100:8080, which reaches a relay
 that accepts only POST /v1/chat/completions, discards every guest header and
 calls the one upstream URL (adding OpenCode Go's client headers when enabled).
@@ -460,6 +462,11 @@ def staged_project(spec):
                 for entry in entries:
                     if entry.name == ".git":
                         continue
+                    if entry.name == ".gitignore":
+                        if not entry.is_file(follow_symlinks=False):
+                            raise SystemExit(f"boot/relay: --stage-project {spec}: "
+                                             ".gitignore is not a regular file")
+                        continue
                     if entry.name.startswith("."):
                         raise SystemExit(f"boot/relay: --stage-project {spec}: "
                                          "dot name")
@@ -585,7 +592,8 @@ def main():
                         help="copy one named outside source into the guest tree")
     parser.add_argument("--stage-project", action="append", default=[],
                         metavar="SRC=DEST",
-                        help="like --stage for a project directory, omitting .git entries")
+                        help="like --stage for a project directory, omitting .git "
+                             "entries and keeping regular .gitignore files")
     parser.add_argument("--collect", metavar="GUEST=HOST_DIR",
                         help="after QEMU exits, copy one guest subtree into a new host dir")
     parser.add_argument("--collect-base", metavar="DIR",

@@ -28,6 +28,29 @@ def _strerror(error):
     return error.strerror or type(error).__name__
 
 
+def _has_git_component(path):
+    return ".git" in Path(os.fsdecode(path)).parts
+
+
+def host_project_path(path):
+    """Validate an explicit host path without resolving it; return its absolute form."""
+    raw = Path(os.fsdecode(path))
+    if ".git" in raw.parts:
+        raise ValueError("must not contain .git")
+    expanded = raw.expanduser()
+    if ".git" in expanded.parts:
+        raise ValueError("must not contain .git")
+    absolute = expanded if expanded.is_absolute() else Path.cwd() / expanded
+    prefix = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        if part == ".git":
+            raise ValueError("must not contain .git")
+        prefix = prefix / part
+        if prefix.is_symlink():
+            raise ValueError("must not contain symlinks")
+    return Path(os.path.normpath(absolute))
+
+
 def _escaped(data, path=False, keep_tab=False):
     """Decode bytes for display, escaping controls and invalid UTF-8."""
     text = data.decode("utf-8", "surrogateescape")
@@ -72,9 +95,10 @@ class Report:
 
 
 class _Collector:
-    def __init__(self, base_exec):
+    def __init__(self, base_exec, skip_git=False):
         self.report = Report()
         self.base_exec = base_exec
+        self.skip_git = skip_git
         self.entries = 0
 
     def skip(self, rel, reason):
@@ -104,6 +128,9 @@ class _Collector:
                     rel = prefix + (name,)
                     if name in (b".", b"..") or b"/" in name or b"\0" in name:
                         self.skip(rel, "invalid name")
+                        continue
+                    if self.skip_git and name == b".git":
+                        self.skip(rel, "reserved .git")
                         continue
                     try:
                         info = os.stat(name, dir_fd=srcfd, follow_symlinks=False)
@@ -242,8 +269,10 @@ class _Collector:
             os.close(source)
 
 
-def _exec_map(base):
+def _exec_map(base, skip_git=False):
     modes = {}
+    if skip_git and _has_git_component(base):
+        return modes
     try:
         root = os.open(os.fsencode(base), os.O_RDONLY | os.O_DIRECTORY | O_FLAGS)
     except OSError:
@@ -257,6 +286,8 @@ def _exec_map(base):
                 for entry in entries:
                     name = os.fsencode(entry.name)
                     if name in (b".", b"..") or b"/" in name or b"\0" in name:
+                        continue
+                    if skip_git and name == b".git":
                         continue
                     try:
                         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -284,12 +315,14 @@ def _exec_map(base):
     return modes
 
 
-def collect(source, dest, exec_base=None):
+def collect(source, dest, exec_base=None, skip_git=False):
     """Copy source into a new dest directory, never following links.
 
     dest must not exist.  exec_base, when given, caps executable bits: a file
     receives execute permission only if both it and the same path in exec_base
     were executable, and never beyond the original's bits.
+    When skip_git is set, entries named .git are omitted at any depth without
+    being opened or followed, and a source path containing .git is refused.
     """
     report = Report()
     dest_bytes = os.fsencode(dest)
@@ -301,20 +334,25 @@ def collect(source, dest, exec_base=None):
         raise
     try:
         os.fchmod(outfd, 0o700)
-        base_exec = _exec_map(exec_base) if exec_base is not None else {}
-        try:
-            srcfd = os.open(os.fsencode(source),
-                            os.O_RDONLY | os.O_DIRECTORY | O_FLAGS)
-        except OSError as error:
-            report.skipped.append(((), "source is not a readable directory: "
-                                       + _strerror(error)))
+        blocked = skip_git and _has_git_component(source)
+        base_exec = (_exec_map(exec_base, skip_git=skip_git)
+                     if exec_base is not None and not blocked else {})
+        if blocked:
+            report.skipped.append(((), "reserved .git path"))
         else:
             try:
-                collector = _Collector(base_exec)
-                collector.run(srcfd, outfd)
-                report = collector.report
-            finally:
-                os.close(srcfd)
+                srcfd = os.open(os.fsencode(source),
+                                os.O_RDONLY | os.O_DIRECTORY | O_FLAGS)
+            except OSError as error:
+                report.skipped.append(((), "source is not a readable directory: "
+                                           + _strerror(error)))
+            else:
+                try:
+                    collector = _Collector(base_exec, skip_git=skip_git)
+                    collector.run(srcfd, outfd)
+                    report = collector.report
+                finally:
+                    os.close(srcfd)
     except BaseException:
         os.close(outfd)
         shutil.rmtree(dest_bytes, ignore_errors=True)
@@ -324,8 +362,11 @@ def collect(source, dest, exec_base=None):
     return report
 
 
-def _tree_files(root, label, skipped):
+def _tree_files(root, label, skipped, skip_git=False):
     files = {}
+    if skip_git and _has_git_component(root):
+        skipped.append(((), f"{label}: reserved .git path"))
+        return files
     try:
         root_fd = os.open(os.fsencode(root),
                           os.O_RDONLY | os.O_DIRECTORY | O_FLAGS)
@@ -344,6 +385,8 @@ def _tree_files(root, label, skipped):
                     rel = prefix + (name,)
                     if name in (b".", b"..") or b"/" in name or b"\0" in name:
                         skipped.append((rel, f"{label}: invalid name"))
+                        continue
+                    if skip_git and name == b".git":
                         continue
                     try:
                         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -471,11 +514,11 @@ def _unified(original, result, rel, added=False, deleted=False):
     return lines
 
 
-def diff_trees(original, result):
+def diff_trees(original, result, skip_git=False):
     """Return (diff_text, skipped) comparing original and result trees."""
     skipped = []
-    before = _tree_files(original, "original", skipped)
-    after = _tree_files(result, "result", skipped)
+    before = _tree_files(original, "original", skipped, skip_git=skip_git)
+    after = _tree_files(result, "result", skipped, skip_git=skip_git)
     lines = []
     for rel in sorted(set(before) | set(after)):
         name = display_rel(rel)
@@ -544,8 +587,8 @@ def diff_trees(original, result):
     return "".join(lines), skipped
 
 
-def write_diff(original, result, output):
-    text, skipped = diff_trees(original, result)
+def write_diff(original, result, output, skip_git=False):
+    text, skipped = diff_trees(original, result, skip_git=skip_git)
     data = text.encode("utf-8")
     path = os.fsencode(output)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_FLAGS, 0o600)

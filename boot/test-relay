@@ -595,21 +595,153 @@ def relay_limits():
         (outside / "linked").mkdir()
         (outside / "linked/key").symlink_to("/etc/passwd")
         (outside / "archive").write_bytes(b"not the pinned archive")
+        repo = outside / "repo"
+        (repo / ".git" / "objects").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("GIT-ROOT-CANARY\n")
+        (repo / "keep.c").write_text("main\n")
+        (repo / "sub").mkdir()
+        (repo / "sub" / "keep.c").write_text("nested\n")
+        (repo / "sub" / ".git").write_text("gitdir: /outside/worktree\n")
+        gitfile = outside / "gitfile"
+        (gitfile / "sub").mkdir(parents=True)
+        (gitfile / ".git").write_text("gitdir: /outside/worktree\n")
+        (gitfile / "keep.c").write_text("worktree\n")
+        (gitfile / "sub" / "keep.c").write_text("worktree-nested\n")
+        outside_git = outside / "outside-git"
+        outside_git.mkdir()
+        (outside_git / "secret").write_text("OUTSIDE-GIT-SECRET\n")
+        gitsymlink = outside / "gitsymlink"
+        (gitsymlink / "sub").mkdir(parents=True)
+        (gitsymlink / ".git").symlink_to(outside_git)
+        (gitsymlink / "keep.c").write_text("linked\n")
+        (gitsymlink / "sub" / "keep.c").write_text("linked-nested\n")
+        dotted = outside / "dotted-repo"
+        (dotted / ".git").mkdir(parents=True)
+        (dotted / ".gitignore").write_text("*.o\n")
+        (dotted / "keep.c").write_text("dotted\n")
+        linked_repo = outside / "linked-repo"
+        (linked_repo / ".git").mkdir(parents=True)
+        (linked_repo / "bad").symlink_to(outside_git / "secret")
+        git_alias = outside / "git-alias"
+        git_alias.symlink_to(repo / ".git")
+        git_parent_alias = outside / "git-parent-alias"
+        git_parent_alias.symlink_to(repo / ".git" / "..")
+        repo_alias = outside / "repo-alias"
+        repo_alias.symlink_to(repo)
         accepted = []
         for spec in (f"{CHECKOUT}/usr/glenda=x", f"{CHECKOUT}=x", f"{Path.home()}=x",
                      "/=x", f"{outside}/dotted=x", f"{outside}/linked=x",
                      f"{outside}/plain=../x", f"{outside}/plain=/x",
                      f"{outside}/.hidden/sub=x", f"{outside}/via/sub=x",
                      f"{outside}/plain@{'0' * 40}=x",
-                     f"{outside}/archive@{'0' * 64}=x"):
+                     f"{outside}/archive@{'0' * 64}=x", f"{repo}=x"):
             try:
                 module.staged(spec)
                 accepted.append(spec)
             except SystemExit:
                 pass
-        check("--stage refuses the checkout, home, dot names, links, escapes and "
-              "unverified pins", not accepted and module.staged(f"{outside}/plain=x"),
-              str(accepted))
+        check("--stage still refuses the checkout, home, dot names, links, escapes, "
+              "unverified pins and repositories",
+              not accepted and module.staged(f"{outside}/plain=x"), str(accepted))
+        project_accepted = []
+        for spec in (f"{repo}=x", f"{gitfile}=x", f"{gitsymlink}=x"):
+            source, pin, target, skip_git = module.staged_project(spec)
+            project_accepted.append((source, pin, target, skip_git))
+        check("--stage-project accepts .git directories, gitfiles and .git symlinks",
+              len(project_accepted) == 3
+              and all(pin is None and skip_git for _, pin, _, skip_git
+                      in project_accepted)
+              and [target for _, _, target, _ in project_accepted]
+              == [module.PurePosixPath("x")] * 3,
+              str(project_accepted))
+        project_refused = []
+        for spec in (f"{repo}/.git=x", f"{repo}/.git/objects=x",
+                     f"{repo}/sub/.git=x", f"{gitfile}/.git=x",
+                     f"{repo}/.git/../sub=x", f"{git_alias}=x",
+                     f"{git_alias}/sub=x", f"{git_alias}/../sub=x",
+                     f"{git_parent_alias}/sub=x", f"{repo_alias}=x",
+                     f"{repo}/keep.c=x", f"{dotted}=x", f"{linked_repo}=x",
+                     f"{repo}=../x", f"{repo}=/x", f"{CHECKOUT}=x"):
+            try:
+                module.staged_project(spec)
+                project_refused.append(spec)
+            except SystemExit:
+                pass
+        check("--stage-project refuses direct .git metadata paths, unnormalized "
+              "or aliased .git components, other dots, links, escapes and "
+              "non-directories",
+              not project_refused and module.staged_project(f"{repo}=x"),
+              str(project_refused))
+        collect_ok = module.collect_spec(
+            f"usr/glenda/project={outside / 'collected'}", f"{repo}/sub", True)
+        collect_legacy = module.collect_spec(
+            f"usr/glenda/project={outside / 'collected'}",
+            f"{repo}/.git/../sub", False)
+        collect_refused = []
+        for base in (f"{repo}/.git/../sub", f"{repo}/.git/sub",
+                     f"{git_alias}/../sub", f"{git_alias}/sub",
+                     f"{git_parent_alias}/sub", f"{repo_alias}/sub"):
+            try:
+                module.collect_spec(
+                    f"usr/glenda/project={outside / 'collected'}", base, True)
+                collect_refused.append(base)
+            except SystemExit:
+                pass
+        check("--collect-base refuses literal and aliased .git paths only when "
+              "--collect-skip-git is set",
+              not collect_refused and collect_ok[3] is True
+              and collect_legacy[2] == (repo / "sub").resolve(),
+              f"{collect_refused} {collect_ok} {collect_legacy}")
+        saved_cwd = Path.cwd()
+        try:
+            os.chdir(repo / ".git" / "objects")
+            cwd_refused = False
+            try:
+                module.staged_project("sub=x")
+            except SystemExit:
+                cwd_refused = True
+            cwd_base_refused = False
+            try:
+                module.collect_spec(
+                    f"usr/glenda/project={outside / 'collected'}", "sub", True)
+            except SystemExit:
+                cwd_base_refused = True
+        finally:
+            os.chdir(saved_cwd)
+        check("project paths reject relative paths from a cwd under .git",
+              cwd_refused and cwd_base_refused,
+              f"{cwd_refused} {cwd_base_refused}")
+        snapshots = {source: snapshot(source)
+                     for source in (repo, gitfile, gitsymlink)}
+        copied = []
+        for name, source in (("repo", repo), ("gitfile", gitfile),
+                             ("gitsymlink", gitsymlink)):
+            destination = outside / "copied" / name
+            module.copy_stage(source, destination, skip_git=True)
+            copied.append(destination)
+        leaked = [str(path) for destination in copied
+                  for path in destination.rglob("*")
+                  if path.is_file() and any(
+                      marker in path.read_bytes()
+                      for marker in (b"GIT-ROOT-CANARY", b"gitdir:",
+                                     b"OUTSIDE-GIT-SECRET"))]
+        check("--stage-project copies no .git directory, gitfile or symlink target",
+              all(not any(path.name == ".git" for path in destination.rglob("*"))
+                  and (destination / "keep.c").read_text()
+                  and (destination / "sub" / "keep.c").read_text()
+                  for destination in copied)
+              and not leaked
+              and all(snapshot(source) == snapshots[source]
+                      for source in (repo, gitfile, gitsymlink)),
+              f"{leaked} {[str(path) for path in copied]}")
+        direct_git = outside / "direct-git"
+        direct_refused = False
+        try:
+            module.copy_stage(repo / ".git", direct_git, skip_git=True)
+        except SystemExit:
+            direct_refused = True
+        check("--stage-project never copies a directly supplied .git metadata path",
+              direct_refused and not direct_git.exists())
         for provider in ("opencode-go", "openrouter"):
             done = subprocess.run(
                 [str(CHECKOUT / "boot/agent"), "--provider", provider,
@@ -948,6 +1080,93 @@ def persistence_copy():
               and second.name == "20260101-000000-2"
               and first_explicit == explicit.resolve() and explicit_refused,
               f"{first.name} {second.name}")
+        git_original = root / "git-original"
+        git_raw = root / "git-raw"
+        git_result = root / "git-result"
+        for directory in (git_original, git_raw):
+            directory.mkdir()
+        (git_original / ".git" / "objects").mkdir(parents=True)
+        (git_original / ".git" / "config").write_text("ORIGINAL-GIT-SECRET\n")
+        (git_original / "edit.c").write_text("old\n")
+        (git_original / "keep.c").write_text("same\n")
+        (git_original / "sub").mkdir()
+        (git_original / "sub" / ".git").write_text("gitdir: /outside/worktree\n")
+        (git_original / "sub" / "nested.c").write_text("nested-old\n")
+        (git_raw / "edit.c").write_text("new\n")
+        (git_raw / "keep.c").write_text("same\n")
+        (git_raw / "sub").mkdir()
+        (git_raw / "sub" / "nested.c").write_text("nested-new\n")
+        (git_raw / ".git").mkdir()
+        (git_raw / ".git" / "config").write_text("GUEST-GIT-SECRET\n")
+        (git_raw / "sub" / ".git").write_text("gitdir: /guest\n")
+        (git_raw / "linked").mkdir()
+        (git_raw / "linked" / ".git").symlink_to(outside / "secret")
+        git_before = snapshot(git_original)
+        git_text, git_skipped = persist.diff_trees(git_original, git_raw,
+                                                   skip_git=True)
+        check("persist: diff omits .git directories, gitfiles and links at any depth",
+              "--- a/edit.c\n+++ b/edit.c" in git_text
+              and "-old\n+new" in git_text
+              and "sub/nested.c" in git_text
+              and ".git" not in git_text
+              and "ORIGINAL-GIT-SECRET" not in git_text
+              and "GUEST-GIT-SECRET" not in git_text
+              and "gitdir:" not in git_text
+              and not git_skipped, str((git_text, git_skipped)))
+        git_report = persist.collect(git_raw, git_result, exec_base=git_original,
+                                     skip_git=True)
+        git_skipped_entries = {persist.display_rel(rel): reason
+                               for rel, reason in git_report.skipped}
+        check("persist: collection omits guest-created .git at any depth and "
+              "reports it",
+              (git_result / "edit.c").read_text() == "new\n"
+              and (git_result / "keep.c").read_text() == "same\n"
+              and (git_result / "sub" / "nested.c").read_text() == "nested-new\n"
+              and not any(path.name == ".git"
+                          for path in git_result.rglob("*"))
+              and set(git_skipped_entries) == {".git", "sub/.git", "linked/.git"}
+              and all(reason == "reserved .git"
+                      for reason in git_skipped_entries.values()),
+              str(git_skipped_entries))
+        check("persist: skip_git leaves the original tree including .git unchanged",
+              snapshot(git_original) == git_before, str(snapshot(git_original)))
+        copied_git = [path.read_bytes() for path in git_result.rglob("*")
+                      if path.is_file()]
+        check("persist: skip_git copies no host or guest git content",
+              not any(marker in data for data in copied_git
+                      for marker in (b"ORIGINAL-GIT-SECRET", b"GUEST-GIT-SECRET",
+                                     b"gitdir:", b"TOPSECRET-OUTSIDE")),
+              str(copied_git[:5]))
+        direct_git_result = root / "direct-git-result"
+        direct_report = persist.collect(git_original / ".git", direct_git_result,
+                                        exec_base=git_original, skip_git=True)
+        check("persist: a directly supplied .git metadata source is refused "
+              "without opening it",
+              list(direct_git_result.iterdir()) == []
+              and direct_report.skipped == [((), "reserved .git path")],
+              str(direct_report.skipped))
+        slash_git_result = root / "slash-git-result"
+        slash_report = persist.collect(git_original / ".git" / ".." / "sub",
+                                       slash_git_result, exec_base=git_original,
+                                       skip_git=True)
+        git_alias = root / "git-alias"
+        git_alias.symlink_to(git_original / ".git")
+        git_parent_alias = root / "git-parent-alias"
+        git_parent_alias.symlink_to(git_original / ".git" / "..")
+        aliases_refused = []
+        for source in (git_alias / ".." / "sub", git_parent_alias / "sub"):
+            try:
+                persist.host_project_path(source)
+            except ValueError:
+                aliases_refused.append(True)
+            else:
+                aliases_refused.append(False)
+        check("persist: literal .git/.. is refused lexically and aliased .git "
+              "boundaries are refused before resolution",
+              list(slash_git_result.iterdir()) == []
+              and slash_report.skipped == [((), "reserved .git path")]
+              and aliases_refused == [True, True],
+              f"{slash_report.skipped} {aliases_refused}")
 
 
 def persistence_agent():
@@ -959,6 +1178,8 @@ def persistence_agent():
         project.mkdir()
         (project / "a.c").write_text("old\n")
         (project / "gone.c").write_text("gone\n")
+        (project / ".git").mkdir()
+        (project / ".git" / "config").write_text("AGENT-GIT-CANARY\n")
         home = root / "home"
         home.mkdir()
         key = home / ".config/sops-nix/secrets/ai/opencode_go_api_key"
@@ -979,7 +1200,9 @@ def persistence_agent():
                                .partition("=")[2])
             base = Path(argv[argv.index("--collect-base") + 1])
             destination.mkdir()
-            shutil.copytree(base, destination, dirs_exist_ok=True)
+            shutil.copytree(base, destination, dirs_exist_ok=True,
+                            ignore=lambda directory, names:
+                            [name for name in names if name == ".git"])
             (destination / "a.c").write_text("new\n")
             (destination / "gone.c").unlink()
             (destination / "added.c").write_text("added\n")
@@ -1035,8 +1258,15 @@ def persistence_agent():
               and all(result.is_dir() and diff.is_file() for result, diff in paths)
               and "--collect" in launched[0]
               and "--collect-base" in launched[0]
+              and "--collect-skip-git" in launched[0]
+              and "--stage-project" in launched[0]
+              and launched[0][launched[0].index("--stage-project") + 1]
+              == f"{project}=usr/glenda/project"
+              and launched[0].count("--stage-project") == 1
               and (paths[0][0] / "a.c").read_text() == "new\n"
-              and (paths[0][0] / "added.c").exists(),
+              and (paths[0][0] / "added.c").exists()
+              and not any(path.name == ".git"
+                          for path in paths[0][0].rglob("*")),
               str((runs, paths, launched)))
         diff_text = paths[0][1].read_text()
         check("agent: the printed diff reflects the collected result",
@@ -1044,9 +1274,14 @@ def persistence_agent():
               and "+++ b/added.c" in diff_text
               and "--- a/gone.c\n+++ /dev/null" in diff_text,
               diff_text)
+        check("agent: the project diff omits the original .git tree",
+              ".git" not in diff_text and "AGENT-GIT-CANARY" not in diff_text,
+              diff_text)
         check("agent: a project run never modifies the original directory",
               (project / "a.c").read_text() == "old\n"
               and (project / "gone.c").read_text() == "gone\n"
+              and (project / ".git" / "config").read_text()
+              == "AGENT-GIT-CANARY\n"
               and not (project / "added.c").exists(), str(list(project.iterdir())))
         check("agent: an abnormal end with no result says so and leaves no empty result",
               missing_code == 2
@@ -1070,6 +1305,28 @@ def persistence_agent():
             check(f"agent: refuses unsafe --out ({message})",
                   done.returncode == 2 and message in done.stderr,
                   f"{done.returncode} {done.stderr[-500:]}")
+        for label, target in (
+                ("direct .git", str(project / ".git")),
+                ("unnormalized .git/..", f"{project}/.git/..")):
+            done = subprocess.run(
+                [str(CHECKOUT / "boot/agent"), "--project", target],
+                capture_output=True, text=True,
+                env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
+            check(f"agent: refuses a {label} metadata project path before "
+                  "resolution",
+                  done.returncode == 2
+                  and "--project path must not contain .git" in done.stderr,
+                  f"{done.returncode} {done.stderr[-500:]}")
+        project_link = root / "project-link"
+        project_link.symlink_to(project)
+        done = subprocess.run(
+            [str(CHECKOUT / "boot/agent"), "--project", str(project_link)],
+            capture_output=True, text=True,
+            env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
+        check("agent: refuses a project path with a symlink component",
+              done.returncode == 2
+              and "--project path must not contain symlinks" in done.stderr,
+              f"{done.returncode} {done.stderr[-500:]}")
 
 
 def persistence_guest(runs):
@@ -1146,6 +1403,74 @@ def persistence_guest(runs):
               and not list(runs.glob("run-*")),
               f"{done.returncode}\n{done.stderr[-2000:]}\n{list(runs.iterdir())}")
 
+
+def persistence_git_guest(runs):
+    persist = load_boot("persist.py")
+    with tempfile.TemporaryDirectory(prefix="9craft-persist-git-") as scratch:
+        root = Path(scratch)
+        project = root / "project"
+        (project / ".git" / "objects").mkdir(parents=True)
+        (project / ".git" / "config").write_text("[core]\nGIT-ROOT-CANARY\n")
+        (project / "keep.c").write_text("old\n")
+        (project / "gone.c").write_text("gone\n")
+        (project / "sub").mkdir()
+        (project / "sub" / "keep.c").write_text("nested-old\n")
+        (project / "sub" / ".git").write_text(
+            "gitdir: /outside/worktree\nGIT-FILE-CANARY\n")
+        before = snapshot(project)
+        result = root / "result"
+        program = (
+            "cd /usr/glenda/project\n"
+            "if(test -e .git) echo GIT-ROOT-LEAK\n"
+            "if(test -e sub/.git) echo GIT-NEST-LEAK\n"
+            "echo changed > keep.c\n"
+            "echo added > new.c\n"
+            "echo nested-changed > sub/keep.c\n"
+            "rm gone.c\n"
+            "echo PERSIST-GIT-DONE\n"
+        )
+        argv = [str(RELAY), "--stage-project", f"{project}=usr/glenda/project",
+                "--collect", f"usr/glenda/project={result}",
+                "--collect-base", str(project), "--collect-skip-git",
+                "--timeout", "60", "--", program]
+        done = subprocess.run(argv, capture_output=True, text=True)
+        check("persist git guest: contained session with .git root and nested gitfile "
+              "edits, adds and deletes",
+              done.returncode == 0 and "PERSIST-GIT-DONE" in done.stdout
+              and "GIT-ROOT-LEAK" not in done.stdout
+              and "GIT-NEST-LEAK" not in done.stdout
+              and "boot/relay: collected" in done.stderr and result.is_dir()
+              and not list(runs.glob("run-*")),
+              f"{done.returncode}\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}")
+        check("persist git guest: original project including .git is byte-identical "
+              "and unchanged",
+              snapshot(project) == before, str(snapshot(project)))
+        files = [path for path in result.rglob("*") if path.is_file()]
+        check("persist git guest: no .git entry or host git content reaches the result",
+              not any(path.name == ".git" for path in result.rglob("*"))
+              and (result / "keep.c").read_text() == "changed\n"
+              and (result / "new.c").read_text() == "added\n"
+              and (result / "sub" / "keep.c").read_text() == "nested-changed\n"
+              and not (result / "gone.c").exists()
+              and not any(marker in path.read_bytes() for path in files
+                          for marker in (b"GIT-ROOT-CANARY", b"GIT-FILE-CANARY",
+                                         b"gitdir:", b"guestdeep")),
+              str([str(path.relative_to(result)) for path in result.rglob("*")]))
+        diff = root / "diff"
+        diff_skipped = persist.write_diff(project, result, diff, skip_git=True)
+        text = diff.read_text()
+        check("persist git guest: diff has edits, additions and deletions but no .git",
+              "--- a/keep.c\n+++ b/keep.c" in text
+              and "-old\n+changed" in text
+              and "+++ b/new.c" in text
+              and "--- a/gone.c\n+++ /dev/null" in text
+              and "-nested-old\n+nested-changed" in text
+              and ".git" not in text
+              and "GIT-ROOT-CANARY" not in text
+              and "GIT-FILE-CANARY" not in text
+              and "gitdir:" not in text
+              and not diff_skipped,
+              text[:3000])
 
 
 def llm_guest():
@@ -1594,6 +1919,7 @@ def main():
         persistence_copy()
         persistence_agent()
         persistence_guest(runs)
+        persistence_git_guest(runs)
         llm_guest()
         plumb_guest()
         kbmap_guest()

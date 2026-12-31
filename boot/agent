@@ -19,7 +19,11 @@ disposable tree into a new host directory outside DIR and the checkout:
 ${XDG_STATE_HOME:-$HOME/.local/state}/9craft/results/TIMESTAMP by default, or
 --out DIR.  The result directory holds project/ (the guest's tree) and diff
 (the unified diff against DIR); both paths are printed, and the original DIR
-is never modified.  The copy never follows links, accepts only regular files
+is never modified.  Entries named .git (directories or gitfiles) at any depth
+are omitted when staging, collecting and diffing, without being opened or
+followed; a source path containing .git, every other dot-prefixed name
+(including .gitignore, tracked or not) and every symlink are still refused.
+The copy never follows links, accepts only regular files
 and directories, strips execute bits unless the same path was executable in
 DIR, caps size and entry count, and reports anything skipped.  The diff is
 built with Python difflib, not Git, and terminal control characters are
@@ -559,8 +563,14 @@ def main():
     args, extra = parser.parse_known_args()
     if args.out and not args.project:
         parser.error("--out needs --project DIR")
+    project_resolved = None
+    persist = None
     if args.project is not None:
-        project_resolved = Path(args.project).expanduser().resolve()
+        persist = load("persist.py")
+        try:
+            project_resolved = persist.host_project_path(args.project)
+        except ValueError as error:
+            parser.error(f"--project path {error}")
         if args.out is not None:
             out_dir = Path(os.path.abspath(os.path.expanduser(args.out)))
             if os.path.lexists(out_dir):
@@ -608,17 +618,19 @@ def main():
                            ("skill", instructions()), ("sources", sources())):
             (scratch / name).write_text(text)
             (scratch / name).chmod(0o755)
-        stages = [f"{claude9.source()}@{claude9.PIN}=usr/glenda/claude9",
-                  f"{go.archive()}@{go.SHA256}=sys/lib/{go.VERSION}",
-                  f"{project}=usr/glenda/project",
-                  f"{scratch}/go=usr/glenda/go",
-                  f"{scratch}/llm=usr/glenda/bin/rc/llm",
-                  f"{scratch}/llmplumb=usr/glenda/bin/rc/llmplumb",
-                  f"{scratch}/plumbing=usr/glenda/lib/plumbing",
-                  f"{scratch}/check=usr/glenda/check",
-                  f"{scratch}/skill=usr/glenda/lib/claude9/skills/9front",
-                  f"{scratch}/sources=sys/man/SOURCES",
-                  f"{scratch}/riostart=usr/glenda/bin/rc/riostart"]
+        stages = [
+            ("--stage", f"{claude9.source()}@{claude9.PIN}=usr/glenda/claude9"),
+            ("--stage", f"{go.archive()}@{go.SHA256}=sys/lib/{go.VERSION}"),
+            ("--stage-project" if args.project is not None else "--stage",
+             f"{project}=usr/glenda/project"),
+            ("--stage", f"{scratch}/go=usr/glenda/go"),
+            ("--stage", f"{scratch}/llm=usr/glenda/bin/rc/llm"),
+            ("--stage", f"{scratch}/llmplumb=usr/glenda/bin/rc/llmplumb"),
+            ("--stage", f"{scratch}/plumbing=usr/glenda/lib/plumbing"),
+            ("--stage", f"{scratch}/check=usr/glenda/check"),
+            ("--stage", f"{scratch}/skill=usr/glenda/lib/claude9/skills/9front"),
+            ("--stage", f"{scratch}/sources=sys/man/SOURCES"),
+            ("--stage", f"{scratch}/riostart=usr/glenda/bin/rc/riostart")]
         argv = [str(CHECKOUT / "boot/relay"), "--upstream", upstream, "--model", model,
                 "--kbmap", args.kbmap, "--vga",
                 "--max-requests", "60" if opencode_go or free else "20", *LIMITS]
@@ -626,11 +638,9 @@ def main():
             argv.append("--opencode-go")
         if free:
             argv.append("--openrouter-free")
-        for stage in stages:
-            argv += ["--stage", stage]
-        persist = load("persist.py") if args.project is not None else None
-        original = (Path(args.project).expanduser().resolve()
-                    if args.project is not None else None)
+        for option, stage in stages:
+            argv += [option, stage]
+        original = project_resolved
         key = os.open(key_file, os.O_RDONLY)
         result_root = None
         try:
@@ -642,7 +652,7 @@ def main():
                           file=sys.stderr)
                     return 2
                 argv += ["--collect", f"usr/glenda/project={result_root / 'project'}",
-                         "--collect-base", str(original)]
+                         "--collect-base", str(original), "--collect-skip-git"]
             try:
                 code = subprocess.run(
                     argv + ["--key-fd", str(key)] + extra,
@@ -659,7 +669,8 @@ def main():
                 diff = result_root / "diff"
                 if not result.is_symlink() and result.is_dir():
                     try:
-                        skipped = persist.write_diff(original, result, diff)
+                        skipped = persist.write_diff(original, result, diff,
+                                                      skip_git=True)
                     except OSError as error:
                         print(f"boot/agent: diff failed: {error}", file=sys.stderr)
                         print(f"result: {result}")

@@ -11,12 +11,15 @@ the runtime binaries and what --stage names, nothing else.  --stage REPO@HASH=DE
 exports one verified commit of a repository outside the checkout; --stage
 ARCHIVE@SHA256=DEST unpacks a tar archive with that digest; --stage PATH=DEST
 copies a file or directory outside the checkout that has no symlink, and no dot
-name inside it or on its path.  DEST is a new path in the guest tree.  Its network is
-restrict=on with two forwards: the root 9P channel of boot/exec, and
-10.0.2.100:8080, which reaches a relay that accepts only
-POST /v1/chat/completions, discards every guest header and calls the one
-upstream URL (adding OpenCode Go's client headers when enabled).  The API key,
-read from --key-fd, stays in this host process.
+name inside it or on its path.  --stage-project SRC=DEST does the same for a
+project directory, except that entries named .git (directories or gitfiles) at
+any depth are omitted without opening or following them; a source path
+containing .git, any other dot name, and any symlink are still refused.  DEST
+is a new path in the guest tree.  Its network is restrict=on with two forwards:
+the root 9P channel of boot/exec, and 10.0.2.100:8080, which reaches a relay
+that accepts only POST /v1/chat/completions, discards every guest header and
+calls the one upstream URL (adding OpenCode Go's client headers when enabled).
+The API key, read from --key-fd, stays in this host process.
 boot/exec itself is unchanged.
 
 --collect GUEST_PATH=HOST_DIR copies one guest subtree into a new host
@@ -24,8 +27,9 @@ directory after QEMU has exited and before the disposable tree is dropped.
 Only regular single-link files and directories are copied, links are never
 followed, modes are rebuilt (executable bits only where --collect-base DIR
 allows the same path), sizes and entries are capped, and every skipped entry
-is reported on stderr.  The destination must not exist and must be outside the
-checkout.
+is reported on stderr.  --collect-skip-git omits .git entries at any depth and
+never opens or follows them.  The destination must not exist and must be
+outside the checkout.
 
 With a program the exit status is that of boot/exec.  Without one the serial
 console is interactive (quit with Ctrl-a x); --vga adds a screen running rio
@@ -312,7 +316,7 @@ def load_persist():
 persist = load_persist()
 
 
-def collect_spec(spec, base):
+def collect_spec(spec, base, skip_git=False):
     """Validate --collect and --collect-base before booting anything."""
     guest, sep, host = spec.partition("=")
     parts = guest.split("/")
@@ -329,19 +333,26 @@ def collect_spec(spec, base):
         raise SystemExit(f"boot/relay: --collect {spec}: destination inside checkout")
     base_path = None
     if base is not None:
-        base_path = Path(os.path.expanduser(base)).resolve()
+        if skip_git:
+            try:
+                base_path = persist.host_project_path(base)
+            except ValueError as error:
+                raise SystemExit(f"boot/relay: --collect-base {base}: {error}")
+        else:
+            base_path = Path(os.path.expanduser(base)).resolve()
         if not base_path.is_dir():
             raise SystemExit(f"boot/relay: --collect-base {base}: not a directory")
         if resolved == base_path or resolved.is_relative_to(base_path):
             raise SystemExit(f"boot/relay: --collect {spec}: destination inside "
                              "the original directory")
-    return tuple(parts), resolved, base_path
+    return tuple(parts), resolved, base_path, skip_git
 
 
 def collect_result(run_dir, spec):
-    parts, destination, base = spec
+    parts, destination, base, skip_git = spec
     try:
-        report = persist.collect(run_dir.joinpath(*parts), destination, base)
+        report = persist.collect(run_dir.joinpath(*parts), destination, base,
+                                 skip_git=skip_git)
     except OSError as error:
         print(f"boot/relay: collect failed: {error}", file=sys.stderr, flush=True)
         return False
@@ -377,20 +388,27 @@ def export(repository, commit, target):
         raise SystemExit(f"boot/relay: git archive {commit} failed")
 
 
+def _stage_paths(spec, option, source, dest, path=None):
+    target = PurePosixPath(dest)
+    if not source or not target.parts or target.is_absolute() or ".." in target.parts:
+        want = "SRC[@HASH]=relative/dest" if option == "--stage" else "SRC=relative/dest"
+        raise SystemExit(f"boot/relay: {option} {spec}: want {want}")
+    given = Path(source)
+    if path is None:
+        path = given.resolve()
+    if path.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(path) \
+            or Path.home().is_relative_to(path):
+        raise SystemExit(f"boot/relay: {option} {spec}: source must be outside the "
+                         "checkout and must not contain it or the home directory")
+    return given, path, target
+
+
 def staged(spec):
-    """Validate one --stage argument into (source, pin or None, destination)."""
+    """Validate one --stage argument into (source, pin, destination, skip_git)."""
     source, _, dest = spec.rpartition("=")
     pinned = re.fullmatch(r"(.+)@([0-9a-f]{40}|[0-9a-f]{64})", source)
     source, pin = pinned.groups() if pinned else (source, None)
-    target = PurePosixPath(dest)
-    if not source or not target.parts or target.is_absolute() or ".." in target.parts:
-        raise SystemExit(f"boot/relay: --stage {spec}: want SRC[@HASH]=relative/dest")
-    given = Path(source)
-    path = given.resolve()
-    if path.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(path) \
-            or Path.home().is_relative_to(path):
-        raise SystemExit(f"boot/relay: --stage {spec}: source must be outside the "
-                         "checkout and must not contain it or the home directory")
+    given, path, target = _stage_paths(spec, "--stage", source, dest)
     if pin and len(pin) == 64:
         if not path.is_file():
             raise SystemExit(f"boot/relay: --stage {spec}: no such archive")
@@ -416,7 +434,58 @@ def staged(spec):
                         piece for name in names[1:]
                         for piece in name.relative_to(given).parts)]):
             raise SystemExit(f"boot/relay: --stage {spec}: symlink or dot name")
-    return path, pin, target
+    return path, pin, target, False
+
+
+def staged_project(spec):
+    """Validate one --stage-project argument, omitting only .git entries."""
+    source, _, dest = spec.rpartition("=")
+    path = None
+    if source:
+        try:
+            path = persist.host_project_path(source)
+        except ValueError as error:
+            raise SystemExit(f"boot/relay: --stage-project {spec}: {error}")
+    _, path, target = _stage_paths(spec, "--stage-project", source, dest, path)
+    if not path.is_dir():
+        raise SystemExit(f"boot/relay: --stage-project {spec}: "
+                         "no such project directory")
+    if any(part.startswith(".") for part in path.parts):
+        raise SystemExit(f"boot/relay: --stage-project {spec}: symlink or dot name")
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name == ".git":
+                        continue
+                    if entry.name.startswith("."):
+                        raise SystemExit(f"boot/relay: --stage-project {spec}: "
+                                         "dot name")
+                    if entry.is_symlink():
+                        raise SystemExit(f"boot/relay: --stage-project {spec}: "
+                                         "symlink")
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+        except OSError as error:
+            raise SystemExit(f"boot/relay: --stage-project {spec}: cannot read "
+                             f"source: {error}")
+    return path, None, target, True
+
+
+def _ignore_git(directory, names):
+    return [name for name in names if name == ".git"]
+
+
+def copy_stage(source, target, skip_git=False):
+    if source.is_dir():
+        if skip_git and persist._has_git_component(source):
+            raise SystemExit("boot/relay: --stage-project: reserved .git path")
+        shutil.copytree(source, target, symlinks=True,
+                        ignore=_ignore_git if skip_git else None)
+    else:
+        shutil.copy2(source, target)
 
 
 def sanitized_copy(destination, stages):
@@ -427,7 +496,7 @@ def sanitized_copy(destination, stages):
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cp", "-a", "--reflink=always", "--", str(CHECKOUT / name),
                         str(target)], check=True)
-    for source, pin, dest in stages:
+    for source, pin, dest, skip_git in stages:
         target = destination / dest
         if target.exists():
             raise SystemExit(f"boot/relay: --stage destination exists: {dest}")
@@ -438,10 +507,8 @@ def sanitized_copy(destination, stages):
         elif pin:
             target.mkdir()
             export(source, pin, target)
-        elif source.is_dir():
-            shutil.copytree(source, target, symlinks=True)
         else:
-            shutil.copy2(source, target)
+            copy_stage(source, target, skip_git)
     for path in destination.rglob("*"):
         if path.is_symlink():
             raise SystemExit(f"boot/relay: symlink in the guest tree: "
@@ -516,10 +583,15 @@ def main():
                         help="relay lifetime")
     parser.add_argument("--stage", action="append", default=[], metavar="SRC[@PIN]=DEST",
                         help="copy one named outside source into the guest tree")
+    parser.add_argument("--stage-project", action="append", default=[],
+                        metavar="SRC=DEST",
+                        help="like --stage for a project directory, omitting .git entries")
     parser.add_argument("--collect", metavar="GUEST=HOST_DIR",
                         help="after QEMU exits, copy one guest subtree into a new host dir")
     parser.add_argument("--collect-base", metavar="DIR",
                         help="original directory whose executable bits cap --collect")
+    parser.add_argument("--collect-skip-git", action="store_true",
+                        help="omit .git entries at any depth while collecting")
     parser.add_argument("--vga", action="store_true", help="give the guest a screen")
     parser.add_argument("--kbmap", metavar="NAME",
                         help="keyboard map from sys/lib/kbmap to load at boot "
@@ -539,7 +611,10 @@ def main():
         program += "\n"
     if args.collect_base and not args.collect:
         parser.error("--collect-base needs --collect")
-    collect = collect_spec(args.collect, args.collect_base) if args.collect else None
+    if args.collect_skip_git and not args.collect:
+        parser.error("--collect-skip-git needs --collect")
+    collect = (collect_spec(args.collect, args.collect_base, args.collect_skip_git)
+               if args.collect else None)
 
     key = ""
     if args.key_fd is not None:
@@ -552,7 +627,8 @@ def main():
 
     if not (CHECKOUT / "boot/u9fs/u9fs").exists():
         subprocess.run(["make", "-s", "-C", str(CHECKOUT / "boot/u9fs")], check=True)
-    stages = [staged(spec) for spec in args.stage]
+    stages = ([staged(spec) for spec in args.stage]
+              + [staged_project(spec) for spec in args.stage_project])
     kbmap = args.kbmap if args.kbmap is not None else ("la" if args.vga else None)
     if kbmap is not None:
         kbmap = kbmap_spec(kbmap)
